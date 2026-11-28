@@ -63,6 +63,8 @@ relay.py threads [--json]   List Rook's thread roster: every open, unsettled or 
                             at once. It needs a running Rook.
 relay.py herdr agents       List every Herdr agent here and on the saved Herdr machines: name, kind, state
                             (working, blocked, done, idle or unknown), folder and machine.
+relay.py herdr watch [AGENT] [--workspace NAME] [--tab NAME] [--machine NAME]
+                            Watch an existing agent by name, workspace or tab. Reports completion and questions.
 relay.py herdr read AGENT [--machine NAME] [--lines N] [--source visible|recent-unwrapped]
                             Print a Herdr agent's state and the last N lines of its screen, 40 by default.
 relay.py herdr send AGENT [--machine NAME] TEXT|-
@@ -1857,12 +1859,12 @@ def no_machine_error(name):
     return f"No machine named {name}. Machines: {', '.join(table)}.{note}"
 
 
-def ask_watch(thread, machine, title):
+def ask_watch(thread, machine, title, since=None):
     """Ask the running Rook to watch a thread. If no service is listening, save the watch for the next start."""
-    answer = ask_rook("watch", json.dumps({"thread": thread, "machine": machine, "title": title}))
+    answer = ask_rook("watch", json.dumps({"thread": thread, "machine": machine, "title": title, "since": since}))
     if answer is None:
         entries = watch.load()
-        watch.add(entries, thread, machine, title)
+        watch.add(entries, thread, machine, title, since=since)
         watch.save(entries)
     return answer
 
@@ -1963,6 +1965,22 @@ def herdr_command(argv):
             lines += [herdr.agent_line(agent, label or "this machine") for agent in agents]
         utter("\n".join(lines) or "Herdr runs no agents.")
         return
+    if verb == "watch":
+        workspace = take_option(args, "--workspace")
+        tab = take_option(args, "--tab")
+        if len(args) > 1 or not (args or workspace or tab):
+            leave("Usage: relay.py herdr watch [AGENT] [--workspace NAME] [--tab NAME] [--machine NAME]")
+        try:
+            agent, location = herdr.watch_target(machine, args[0] if args else None, workspace, tab)
+        except herdr.Failed as error:
+            leave(str(error))
+        seq = agent.get("state_change_seq")
+        since = seq - (agent.get("agent_status") == "blocked") if type(seq) is int else None
+        answer = ask_watch(watch.herdr_thread(machine, herdr.target(agent)), watch.local_machine(), location, since)
+        if answer is not None and not answer.get("ok"):
+            leave(answer.get("error") or "Rook could not register the Herdr watch.")
+        print(f"Rook {'is watching' if answer is not None else 'will watch after it starts'} {location}.")
+        return
     if verb == "read" and args:
         lines = take_count(args, "--lines", 40)
         source = take_option(args, "--source")
@@ -2029,7 +2047,7 @@ def herdr_command(argv):
         except herdr.Failed as error:
             leave(f"{error}.")
         return
-    leave("Usage: relay.py herdr agents | read AGENT | send AGENT TEXT | configure AGENT --model MODEL or --effort LEVEL "
+    leave("Usage: relay.py herdr agents | watch [AGENT] [--workspace NAME] [--tab NAME] | read AGENT | send AGENT TEXT | configure AGENT --model MODEL or --effort LEVEL "
           "| start FOLDER --kind KIND TEXT | install [--dry-run]")
 
 
@@ -3397,6 +3415,8 @@ if verb == ["agent", "prompt"]:
     out({"type": "agent_prompted"})
 if verb == ["workspace", "list"]:
     out({"workspaces": state.get("workspaces", [])})
+if verb == ["tab", "list"]:
+    out({"tabs": state.get("tabs", {}).get(args[args.index("--workspace") + 1], [])})
 if verb == ["pane", "list"]:
     out({"panes": state.get("panes", [])})
 if verb == ["tab", "create"]:
@@ -3642,6 +3662,28 @@ def check_herdr():
             assert (herdr.records(sends)[-1]["outcome"], herdr.records(sends)[-1]["result"]) == (
                 "unknown", "Rook stopped mid-send")
             assert (here, "herdr:fake9") in watcher.entries and prompts("fake9") == 1
+            code, out = run("herdr", "watch", "--tab", "Testing", "--workspace", "Rook")
+            assert code == 1 and "No Herdr workspace" in out, out
+            panes = {
+                "w1:p1": {**agent("other", "working", 20), "name": None, "workspace_id": "w1", "tab_id": "w1:t1"},
+                "w1:p2": {**agent("testing", "blocked", 21, kind="agy"), "name": None, "workspace_id": "w1",
+                          "tab_id": "w1:t2", "pane_id": "w1:p2"},
+            }
+            fake(workspaces=[{"workspace_id": "w1", "label": "rook"}],
+                 tabs={"w1": [{"tab_id": "w1:t1", "label": "1", "number": 1},
+                              {"tab_id": "w1:t2", "label": "testing", "number": 2}]},
+                 machines={"local": panes})
+            code, out = run("herdr", "watch", "--tab", "Testing", "--workspace", "Rook")
+            assert code == 0 and "tab Testing in workspace Rook" in out, out
+            entries = watch.load(base / "state/rook/watching.json")
+            assert entries[(here, "herdr:w1:p2")]["since"] == 20 and (here, "herdr:w1:p1") not in entries
+            assert run("herdr", "watch", "--tab", "2")[0] == 0
+            panes["w1:p3"] = {**panes["w1:p2"], "pane_id": "w1:p3", "agent": "codex"}
+            fake(machines={"local": panes})
+            code, out = run("herdr", "watch", "--tab", "testing")
+            assert code == 1 and "Several Herdr agents" in out and "agy" in out and "codex" in out, out
+            assert (here, "herdr:w1:p3") not in watch.load(base / "state/rook/watching.json")
+            assert run("herdr", "watch", "codex", "--tab", "testing")[0] == 0
             watcher.stale_sends()
             assert not said
         finally:

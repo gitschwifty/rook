@@ -1,7 +1,7 @@
 ---
 name: herdr
-description: "Hand ⟦owner⟧'s work to coding agents in Herdr, and report on them. Use it when ⟦owner⟧ uses Herdr or Pi, or names one: their agents, what they are doing, a send, a new agent, or a Pi session, such as \"what are my Herdr agents doing\", \"tell the Herdr agent to\" or \"start a Pi session\". Also use it for a hand-off that names no orchestrator when your system prompt says such hand-offs go to Herdr."
-allowed-tools: Bash(⟦python⟧ ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py herdr agents*), Bash(⟦python⟧ ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py herdr read *), Bash(⟦python⟧ ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py pi *)
+description: "Hand ⟦owner⟧'s work to coding agents in Herdr, and report on them. Use it for Herdr or Pi agents, including requests to watch an existing workspace or tab, send a message, start an agent, or read a Pi session. Also use it for a hand-off that names no orchestrator when your system prompt says such hand-offs go to Herdr."
+allowed-tools: Bash(⟦python⟧ ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py herdr agents*), Bash(⟦python⟧ ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py herdr read *), Bash(⟦python⟧ ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py herdr watch *), Bash(⟦python⟧ ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py pi *)
 ---
 
 # Herdr and Pi
@@ -11,6 +11,7 @@ Herdr runs coding agents in terminal panes, on this machine and on saved Herdr m
 ## Commands
 
 - `relay.py herdr agents` lists every agent: name, kind, state, folder and machine.
+- `relay.py herdr watch [AGENT] [--workspace NAME] [--tab NAME] [--machine NAME]` watches an existing agent for questions and completion. For “watch the testing tab in rook”, run `relay.py herdr watch --tab "testing" --workspace "rook"`. Resolve labels with this command. If several panes match, ask which one using their displayed tab, name, title or agent kind. Use a pane ID internally if the command gives one.
 - `relay.py herdr read AGENT [--machine NAME] [--lines N]` shows the agent's state and screen, including any visible approval for a blocked agent.
 - `relay.py herdr send AGENT [--machine NAME] "<text>"` sends one message.
 - `relay.py herdr configure AGENT [--machine NAME] [--model MODEL] [--effort LEVEL]` changes an idle Codex session when ⟦owner⟧ explicitly asks. Resolve the exact pane and model ID first. Pass only the settings ⟦owner⟧ named. Report what Codex confirms. Ask ⟦owner⟧ to check Codex if the result is uncertain.

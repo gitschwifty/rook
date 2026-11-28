@@ -87,6 +87,49 @@ def agent_line(info, where):
                        short_path(info.get("foreground_cwd") or info.get("cwd")), where))
 
 
+def watch_target(machine, agent=None, workspace=None, tab=None):
+    """Resolve an existing agent from the workspace and tab labels Herdr shows."""
+    if agent and workspace is None and tab is None:
+        return call(machine, "agent", "get", agent)["agent"], f"Herdr agent {agent}"
+
+    def matches(row, value, *fields):
+        return any(str(row.get(field) or "").casefold() == value.casefold() for field in fields)
+
+    location = f"tab {tab}" if tab else f"workspace {workspace}"
+    if tab and workspace:
+        location += f" in workspace {workspace}"
+    workspaces = call(machine, "workspace", "list")["workspaces"]
+    workspaces = [row for row in workspaces if not workspace or matches(row, workspace, "workspace_id", "label")]
+    if not workspaces:
+        raise Failed(f"No Herdr workspace matches {workspace}.")
+    workspace_labels = {row["workspace_id"]: row.get("label") or row["workspace_id"] for row in workspaces}
+    tabs = {}
+    if tab:
+        for workspace_id in workspace_labels:
+            for row in call(machine, "tab", "list", "--workspace", workspace_id)["tabs"]:
+                if matches(row, tab, "tab_id", "label", "number"):
+                    tabs[row["tab_id"]] = row.get("label") or str(row.get("number") or tab)
+    agents = [row for row in call(machine, "agent", "list")["agents"]
+              if row.get("workspace_id") in workspace_labels and (not tab or row.get("tab_id") in tabs)
+              and (not agent or matches(row, agent, "pane_id", "name", "agent", "terminal_title_stripped"))]
+    if not agents:
+        raise Failed(f"No Herdr agent matched {location}.")
+    if len(agents) > 1:
+        choices = []
+        for row in agents:
+            name = row.get("name") or row.get("agent") or "agent"
+            label = workspace_labels[row["workspace_id"]]
+            tab_label = tabs.get(row.get("tab_id"))
+            status = row.get("agent_status") or "unknown"
+            title = row.get("terminal_title_stripped")
+            if title and title != name:
+                name = f"{name}, {title}"
+            choices.append(f"{name} ({status}) in " + (f"tab {tab_label} in " if tab_label else "")
+                           + f"workspace {label}, pane {row['pane_id']}")
+        raise Failed(f"Several Herdr agents match {location}. Ask which one: " + "; ".join(choices) + ".")
+    return agents[0], location
+
+
 SCREEN_LINES = 200  # Claude Code and Codex pad blank lines above their bottom box, so a read takes this many.
 RULE = re.compile(r"[─━]{8,}")
 # The bottom hint of a dialog that waits for a choice. Herdr may read such a dialog as idle.
