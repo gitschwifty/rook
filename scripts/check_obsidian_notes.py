@@ -6,8 +6,8 @@ from pathlib import Path
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "desktop"))
-from obsidian_notes import append_daily_note
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins/obsidian"))
+from commands import append_daily_note
 
 
 def check():

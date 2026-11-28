@@ -1,15 +1,19 @@
-"""Append dictated Markdown to today's note in the service's configured vault."""
+"""Append dictated Markdown to today's note in the configured vault."""
 
 from contextlib import ExitStack
 from datetime import date
 import fcntl
+import json
 import os
 from pathlib import Path
 import stat
+import sys
 
 
 MAX_BYTES = 16 * 1024
 DEFAULT_FOLDER = "rook"
+HELP = """relay.py obsidian-note [TEXT|-]
+                            Append Markdown to today's note in Rook's configured Obsidian vault."""
 
 
 def append_daily_note(vault, text, folder=DEFAULT_FOLDER):
@@ -19,7 +23,7 @@ def append_daily_note(vault, text, folder=DEFAULT_FOLDER):
         raise ValueError("Give nonempty Markdown text without NUL characters.")
     entry = (text.rstrip("\r\n") + "\n").encode()
     if not vault:
-        raise ValueError("Set ROOK_OBSIDIAN_VAULT in the running Rook service's environment first.")
+        raise ValueError("Set the vault in obsidian.json or export ROOK_OBSIDIAN_VAULT first.")
     vault = Path(vault)
     if not vault.is_absolute():
         raise ValueError("ROOK_OBSIDIAN_VAULT must be an absolute path to a vault.")
@@ -62,3 +66,33 @@ def append_daily_note(vault, text, folder=DEFAULT_FOLDER):
                 raise OSError("The daily note write made no progress.")
             remaining = remaining[written:]
     return f"{folder}/{filename}"
+
+
+def note_command(args):
+    import desk
+    import plugin_loader
+
+    if os.environ.get("ROOK_AGENT") and not any(
+            plugin["id"] == "obsidian" for plugin in plugin_loader.activation()["active_plugins"]):
+        sys.exit("Enable the Obsidian plugin to save dictated notes.")
+    if len(args) > 1:
+        sys.exit("Usage: relay.py obsidian-note [TEXT|-]")
+    text = args[0] if args and args[0] != "-" else sys.stdin.read(MAX_BYTES + 1)
+    config = desk.config_dir() / "rook/obsidian.json"
+    try:
+        try:
+            saved = json.loads(config.read_text())
+        except FileNotFoundError:
+            saved = {}
+        if not isinstance(saved, dict) or any(key in saved and not isinstance(saved[key], str)
+                                             for key in ("vault", "folder")):
+            raise ValueError(f"{config} must contain a JSON object with string vault and folder values.")
+        vault = os.environ.get("ROOK_OBSIDIAN_VAULT") or saved.get("vault")
+        folder = os.environ.get("ROOK_OBSIDIAN_FOLDER") or saved.get("folder", DEFAULT_FOLDER)
+        path = append_daily_note(vault, text, folder)
+    except (OSError, ValueError) as error:
+        sys.exit(f"Could not save the Obsidian note: {error}")
+    print(f"Saved to {path}.")
+
+
+COMMANDS = {"obsidian-note": note_command}

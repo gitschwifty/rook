@@ -114,6 +114,7 @@ RECORDING_MINUTES = 10
 # No default server address is shipped in code: configure medium_voice_url in settings.json or ROOK_MEDIUM_VOICE_URL.
 VOICE_ENGINES = ("small", "medium")
 TTS_THREADS = 2  # Local speech synthesis, including the medium voice's fallback.
+RECOGNISER_THREADS = 4  # AirType's normal CPU thread count.
 PERF_LOGGING = "off"
 MEDIUM_VOICE_URL = os.environ.get("ROOK_MEDIUM_VOICE_URL", "").strip().rstrip("/")
 # The two speech-to-text models a public install offers, by AirType model name. Unset keeps AirType's own choice.
@@ -190,10 +191,8 @@ def valid(data):
             found[key] = value
         elif key == "perf_logging" and value in ("on", "off"):
             found[key] = value
-        elif (key == "perf_log_path" and isinstance(value, str) and not any(c in value for c in "\x00\r\n")
-              and (os.path.isabs(value) or value.startswith("~/")) and not value.endswith("/")):
-            path = Path(os.path.expanduser(value))
-            if path.is_absolute() and path.name and path.name != "..":
+        elif key == "perf_log_path":
+            if (path := perf_path_in_state(value)) is not None:
                 found[key] = str(path)
         elif (key in RANGES and isinstance(value, (int, float)) and not isinstance(value, bool)
               and RANGES[key][0] <= value <= RANGES[key][1]):
@@ -592,10 +591,24 @@ def medium_voice(path, timeout=3):
         return None
 
 
+def perf_state_dir():
+    return Path(os.path.abspath(desk.state_dir() / "rook"))
+
+
+def perf_path_in_state(value):
+    if not isinstance(value, str) or not value or value.endswith("/") or any(c in value for c in "\x00\r\n"):
+        return None
+    root = perf_state_dir()
+    path = root / Path(os.path.expanduser(value))
+    if path != root and path.is_relative_to(root) and ".." not in path.parts:
+        return path
+    return None
+
+
 def perf_log_path_in_force(saved):
-    if "perf_log_path" in saved:
-        return Path(saved["perf_log_path"]), "settings file"
-    return desk.state_dir() / "rook/perf.jsonl", "default"
+    if (path := perf_path_in_state(saved.get("perf_log_path"))) is not None:
+        return path, "settings file"
+    return perf_state_dir() / "perf.jsonl", "default"
 
 
 def listen_after_in_force(saved):

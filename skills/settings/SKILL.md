@@ -39,7 +39,7 @@ You may change exactly the settings in this table yourself. Everything else abou
 | `screenshots` | Whether each request carries a screenshot of the focused window | `on` (the default) or `off` |
 | `tts_threads` | CPU threads for local speech synthesis, including the medium voice fallback. Applies at the next start | 1 to 16. Default is 2 |
 | `smart_turn_threads` | CPU threads for Smart Turn inference. Applies at the next start | 1 to 16. Default is 2 |
-| `recogniser_threads` | CPU threads for speech recognition. Applies at the next start | 1 to 16. Default is 2 |
+| `recogniser_threads` | CPU threads for speech recognition. Applies at the next start | 1 to 16. Default is 4 |
 | `recogniser_model` | Which speech-to-text model hears ⟦owner⟧. `en` is Parakeet English, `multi` is Parakeet in 25 European languages. It takes effect at the next start | `en` or `multi` |
 | `talk_keys` | The keys ⟦owner⟧ holds to talk. It applies at once | A comma list, such as `RightCtrl,F15,F14`, or `none`. `+F13` adds a key and `-F13` drops one. Right Alt waits a moment, so typing with it does not start you listening |
 

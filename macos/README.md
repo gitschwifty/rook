@@ -18,9 +18,7 @@ Rook's Claude session allows its own local relay socket. To connect Rook to an e
 
 ## Obsidian dictation
 
-Export `ROOK_OBSIDIAN_VAULT="$HOME/obsidian"` (or your own absolute vault path) before generating the companion LaunchAgent. For an existing install, run `launchd/install.sh` from the updated Rook source using the same `--app`, `--python`, and `--workspace` paths as your current job. Reload the launch job after updating its plist. A manually started Rook uses the same variable in its launch environment.
-
-Use your talk key and say “Save this to Obsidian” followed by the note. By default, Rook creates or appends to `rook/YYYY-MM-DD.md` inside the vault. Export `ROOK_OBSIDIAN_FOLDER` before generating the LaunchAgent to choose a different top-level folder name. The `daily` folder name is reserved.
+Use **Open Config** to find the running instance’s config directory, then follow the [Obsidian plugin setup](../README.md#obsidian-dictation). If your previous LaunchAgent supplied the vault through environment variables, put the vault path in `obsidian.json` before regenerating the LaunchAgent.
 
 ## Speech performance and focus
 

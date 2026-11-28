@@ -1,6 +1,7 @@
 """Bounded, content-free request timings and local process measurements."""
 
 import asyncio
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
 import os
@@ -218,8 +219,12 @@ class Trace:
 
 
 class PerfLog:
-    def __init__(self, path, session, workers, warn, event=None):
+    def __init__(self, path, session, workers, warn, event=None, *, state_dir=None):
         self.path, self.session, self.workers, self.warn = path, session, workers, warn
+        self.state_dir = path.parent if state_dir is None else state_dir
+        self.relative_path = path.relative_to(self.state_dir)
+        if not self.relative_path.name or ".." in self.relative_path.parts:
+            raise ValueError("The performance log must be a file within the state directory.")
         self.event = event
         self.read_process = process_reader()
         self.read_memory = memory_reader()
@@ -430,23 +435,36 @@ class PerfLog:
 
     def append(self, row):
         line = (json.dumps(row, separators=(",", ":")) + "\n").encode()
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            existing = self.path.lstat()
-        except FileNotFoundError:
-            existing = None
-        if existing and (not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1 or existing.st_uid != os.getuid()):
-            raise OSError(f"The performance log path is not a regular file: {self.path}")
-        if existing and existing.st_size + len(line) > LOG_BYTES:
-            self.path.replace(self.path.with_suffix(self.path.suffix + ".1"))
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-        with os.fdopen(os.open(self.path, flags, 0o600), "ab") as handle:
-            info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
-                raise OSError("The performance log must be a regular file with one link owned by the current user.")
-            if stat.S_IMODE(info.st_mode) != 0o600:
-                os.fchmod(handle.fileno(), 0o600)
-            handle.write(line)
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        dirs = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        with ExitStack() as opened:
+            parent = os.open(self.state_dir, dirs)
+            opened.callback(os.close, parent)
+            for part in self.relative_path.parts[:-1]:
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=parent)
+                except FileExistsError:
+                    pass
+                parent = os.open(part, dirs, dir_fd=parent)
+                opened.callback(os.close, parent)
+            name = self.relative_path.name
+            try:
+                existing = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                existing = None
+            if existing and (not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1
+                             or existing.st_uid != os.getuid()):
+                raise OSError(f"The performance log path is not a regular file: {self.path}")
+            if existing and existing.st_size + len(line) > LOG_BYTES:
+                os.replace(name, name + ".1", src_dir_fd=parent, dst_dir_fd=parent)
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(name, flags, 0o600, dir_fd=parent), "ab") as handle:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+                    raise OSError("The performance log must be a regular file with one link owned by the current user.")
+                if stat.S_IMODE(info.st_mode) != 0o600:
+                    os.fchmod(handle.fileno(), 0o600)
+                handle.write(line)
 
 
 async def check():
@@ -536,6 +554,23 @@ async def check():
         assert len(row["tool_calls"]) == MAX_TOOLS and row["tool_calls"][0]["status"] == "error"
         assert "not logged" not in json.dumps(row)
         assert row["tool_calls"][-1]["status"] == "unfinished"
+
+        root = path.parent / "state"
+        outside = path.parent / "outside"
+        outside.mkdir()
+        nested = root / "diagnostics/perf.jsonl"
+        PerfLog(nested, "fixture", lambda: {}, print, state_dir=root).append({"nested": True})
+        assert json.loads(nested.read_text()) == {"nested": True}
+        (root / "redirect").symlink_to(outside, target_is_directory=True)
+        (root / "linked.jsonl").symlink_to(outside / "linked.jsonl")
+        for relative in ("redirect/perf.jsonl", "linked.jsonl"):
+            try:
+                PerfLog(root / relative, "fixture", lambda: {}, print, state_dir=root).append({"escaped": True})
+            except OSError:
+                pass
+            else:
+                raise AssertionError(f"The performance log followed a symlink: {relative}")
+        assert not list(outside.iterdir())
     print("Request performance log: all checks passed.")
 
 
