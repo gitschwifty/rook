@@ -10,7 +10,7 @@ import stat
 import sys
 
 
-MAX_BYTES = 16 * 1024
+MAX_BYTES = 256 * 1024
 DEFAULT_FOLDER = "rook"
 HELP = """relay.py obsidian-note [TEXT|-]
                             Append Markdown to today's note in Rook's configured Obsidian vault."""
@@ -18,7 +18,7 @@ HELP = """relay.py obsidian-note [TEXT|-]
 
 def append_daily_note(vault, text, folder=DEFAULT_FOLDER):
     if len(text.encode()) > MAX_BYTES:
-        raise ValueError("An Obsidian note can be at most 16 KiB.")
+        raise ValueError("An Obsidian note can be at most 256 KiB.")
     if not text.strip() or "\0" in text:
         raise ValueError("Give nonempty Markdown text without NUL characters.")
     entry = (text.rstrip("\r\n") + "\n").encode()

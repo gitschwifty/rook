@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins/obsidian"))
-from commands import append_daily_note
+from commands import MAX_BYTES, append_daily_note
 
 
 def check():
@@ -30,6 +30,15 @@ def check():
 
         assert append_daily_note(vault, "Custom", "Game notes") == f"Game notes/{filename}"
         assert (vault / "Game notes" / filename).read_text() == "Custom\n"
+        large = "x" * (32 * 1024)
+        assert append_daily_note(vault, large, "Large notes") == f"Large notes/{filename}"
+        assert (vault / "Large notes" / filename).read_text() == f"{large}\n"
+        try:
+            append_daily_note(vault, "x" * (MAX_BYTES + 1), "Large notes")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Accepted note exceeding MAX_BYTES")
         (vault / "alias").symlink_to(daily, target_is_directory=True)
         for folder in ("daily", "DAILY", "../daily", "rook/subfolder", "rook\\daily", "alias"):
             try:

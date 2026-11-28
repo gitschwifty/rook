@@ -120,7 +120,7 @@ def screen_tail(text, lines, blocked=False):
                        if APPROVAL.search(kept[i])), None)
         if prompt is not None:
             head = "\n".join(kept[prompt:prompt + lines]).strip()
-            return head[:settings.READBACK_LIMIT]
+            return head if len(head) <= settings.READBACK_LIMIT else head[:settings.READBACK_LIMIT] + "..."
     elif not dialog("\n".join(kept[-15:])):
         # Claude Code's input box starts with ❯ under a rule, and Codex's with ›. The footer follows it.
         for at in range(len(kept) - 1, max(len(kept) - 8, 0) - 1, -1):

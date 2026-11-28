@@ -4160,8 +4160,8 @@ class Companion:
         if voice and voice.returncode is None and not self.dark and not self.talking():
             who = getattr(self.harness, "short", "Rook")
             lead = {"Bash": f"{who} wants to run a command.", "Read": f"{who} wants to read a file."}.get(tool, title)
-            if len(preview) > 220:
-                preview = preview[:220].rstrip() + ". Hover over the buttons for the full request."
+            if len(preview) > RENDER_TEXT_LIMIT:
+                preview = preview[:RENDER_TEXT_LIMIT].rstrip() + ". Hover over the buttons for the full request."
             spoken = f"{lead} {preview}".strip()
             if tool != "AskUserQuestion":
                 spoken = f"{spoken.rstrip('.')}. Hold Right Option and say yes or no."
