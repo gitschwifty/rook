@@ -6200,9 +6200,15 @@ class Companion:
                 process = await asyncio.create_subprocess_exec("hyprctl", command, "-j", stdout=asyncio.subprocess.PIPE)
                 try:
                     output, _ = await asyncio.wait_for(process.communicate(), 1)
-                except TimeoutError:
-                    process.kill()
-                    await process.wait()
+                except (TimeoutError, asyncio.CancelledError) as exc:
+                    if process.returncode is None:
+                        try:
+                            process.kill()
+                        except ProcessLookupError:
+                            pass
+                        await process.wait()
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
                     output = b""
             except OSError:
                 return None
@@ -6336,6 +6342,15 @@ class Companion:
                 else:
                     shutil.rmtree(tmpdir, ignore_errors=True)
 
+    async def recording_shots(self, dark):
+        """Resolve the foreground window and prepare image context alongside microphone capture."""
+        window = await self.hyprctl("activewindow") or {}
+        in_game = bool(self.game and window.get("title", "").startswith("World of Warcraft"))
+        if dark:
+            return await self.no_shots(in_game)
+        return await self.bounded_shots(self.game_screenshots(window) if in_game else self.screenshot(window),
+                                        in_game)
+
     async def record(self, released):
         trace = self.perf_log.begin("spoken", "talk_key") if self.perf_log is not None else None
         if self.pipeline is None:
@@ -6344,8 +6359,6 @@ class Companion:
             self.log("capture_error", error="Speech recognition is not on this system yet.")
             return
         approval_card = getattr(released, "approval_card", None)
-        window = await self.hyprctl("activewindow") or {}
-        in_game = bool(self.game and window.get("title", "").startswith("World of Warcraft"))
         if released.is_set():
             if trace:
                 trace.finish("cancelled")
@@ -6363,11 +6376,12 @@ class Companion:
         self.recording = True
         self.recording_started.set()
         self.show("listening", level=0.0)
+        shots = None if approval_card else self.loop.create_task(
+            self.recording_shots(self.dark and not DARK_SCREENSHOTS))
         if trace:
             trace.begin("capture")
-            trace.begin("screenshot")
-        shots = self.loop.create_task(self.no_shots(in_game) if approval_card or self.dark and not DARK_SCREENSHOTS else
-                                      self.game_screenshots(window) if in_game else self.screenshot(window))
+            if shots is not None:
+                trace.begin("screenshot")
         result = None
         record_ms = transcribe_ms = 0
         try:
@@ -6391,7 +6405,6 @@ class Companion:
                                 await asyncio.to_thread(discard_recording, capture)
                             self.hush_hold = False
                             self.restore_media_duck()
-                            shots.cancel()  # A chord means typing: no screenshot is taken or kept.
                             self.show_resting()
                             if trace:
                                 trace.finish("cancelled")
@@ -6400,7 +6413,7 @@ class Companion:
                         transcribe_began = time.monotonic()
                         if trace:
                             trace.input_at = getattr(released, "perf_at", transcribe_began)
-                            if shots.done():
+                            if shots is not None and shots.done():
                                 trace.end("screenshot", complete=not shots.cancelled())
                             trace.begin("recognition", when=trace.input_at)
                         if reservation is not None:
@@ -6432,13 +6445,15 @@ class Companion:
             self.restore_media_duck()
             return
         finally:
+            if shots is not None and not (result and result.text):
+                shots.cancel()  # A chord, empty capture or recording failure discards its window and images.
+                await asyncio.gather(shots, return_exceptions=True)
             if gen == self.recording_gen:  # The watchdog may have let this one go and a new one started.
                 self.recording = False
                 self.capture_finished.set()
             # From here the reply's end resumes it, or at once below when the owner said nothing.
             self.hush_hold = False
         if approval_card:
-            shots.cancel()
             answered = bool(getattr(released, "approval_submitted", False) and result
                             and self.answer_mac_card_voice(approval_card, result.text))
             if trace:
@@ -6450,7 +6465,7 @@ class Companion:
                     self.show_resting()
             self.maybe_restore_media_duck()
         elif result and result.text:
-            images = await self.bounded_shots(shots, in_game)
+            images = await shots
             if trace:
                 trace.end("screenshot", complete=not shots.cancelled())
             await self.submit(result.text, *images, source="spoken", timing={
@@ -12359,7 +12374,68 @@ def check_timing():
     import io
     from types import SimpleNamespace
 
+    async def check_recording_start():
+        window = {"title": "World of Warcraft", "stableId": 1}
+        lookup_started, lookup_done, lookup_cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        capture_started = asyncio.Event()
+        states, submitted = [], []
+        c = Companion.__new__(Companion)
+
+        async def active_window(command):
+            assert command == "activewindow", command
+            lookup_started.set()
+            try:
+                await lookup_done.wait()
+            except asyncio.CancelledError:
+                lookup_cancelled.set()
+                raise
+            return window
+
+        async def open_capture():
+            assert states == ["listening"] and not lookup_done.is_set(), states
+            capture_started.set()
+
+        async def game_screenshots(target):
+            assert target is window, target
+            return "Mode: World of Warcraft.", []
+
+        async def submit(text, label, shots, **_fields):
+            submitted.append((text, label, shots))
+
+        c.__dict__.update(
+            loop=asyncio.get_running_loop(), perf_log=None, voice_id=None, voice_texts={}, playing=set(), voice=None,
+            recording_seconds=lambda: 10, stop_voice=lambda: None, dark=False, game=object(),
+            capture_finished=asyncio.Event(), recording_started=asyncio.Event(), recording_gen=0, capture=None,
+            asr_lock=None, show=lambda state, **_fields: states.append(state), open_capture=open_capture,
+            hyprctl=active_window, game_screenshots=game_screenshots, submit=submit,
+            wait_tail_text=lambda: asyncio.sleep(0), restore_media_duck=lambda: None,
+            show_resting=lambda: states.append("resting"),
+            pipeline=SimpleNamespace(stop_recording=lambda _capture: SimpleNamespace(text="hello")),
+        )
+        for cancelled in (True, False):
+            released = asyncio.Event()
+            states.clear()
+            lookup_started.clear()
+            capture_started.clear()
+            task = asyncio.create_task(c.record(released))
+            try:
+                await asyncio.wait_for(capture_started.wait(), 2)
+                await asyncio.wait_for(lookup_started.wait(), 2)
+                released.cancelled = cancelled
+                released.set()
+                if not cancelled:
+                    lookup_done.set()
+                await asyncio.wait_for(task, 2)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            if cancelled:
+                assert lookup_cancelled.is_set() and states == ["listening", "resting"] and not submitted, states
+        assert submitted == [("hello", "Mode: World of Warcraft.", [])], submitted
+
     async def run():
+        await check_recording_start()
         rows, sent_voice, voice_out = [], [], asyncio.StreamReader()
         c = Companion.__new__(Companion)
         c.__dict__.update(
