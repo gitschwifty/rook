@@ -116,7 +116,7 @@ def screen_tail(text, lines, blocked=False):
     while kept and not kept[-1]:
         kept.pop()
     if blocked:
-        prompt = next((i for i in range(len(kept) - 1, max(-1, len(kept) - 61), -1)
+        prompt = next((i for i in range(len(kept) - 1, -1, -1)
                        if APPROVAL.search(kept[i])), None)
         if prompt is not None:
             head = "\n".join(kept[prompt:prompt + lines]).strip()

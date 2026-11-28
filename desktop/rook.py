@@ -398,11 +398,12 @@ SPOKEN_SENTENCES = 12
 # A step mark in the answer: "{step 2}" lights step 2 of the scene when the sentence that carries it starts to play.
 # Braces never occur in spoken prose, so a mark cannot be mistaken for text. Marks never reach speech, panel or log.
 STEP_MARK = re.compile(r"\{\s*step\s*(\d+)\s*\}[ \t]*", re.IGNORECASE)
-# A diagram mark at the start of the answer: "{diagram TITLE | GRAPH}" (desktop/constellation.py). Rook takes it from
-# the stream and stages it, and it never reaches speech, panel or log. A mark ends at "}", a newline or the text's end;
-# while it is still open at the end of the streamed text, the speech waits. A mark longer than DIAGRAM_HOLD
-# characters is not one: only its "{diagram" goes, and its words are spoken.
-DIAGRAM_HOLD = 600
+# A diagram mark at the start of the answer: "{diagram TITLE | GRAPH}", or "{diagram TITLE | GRAPH | name: PATH}" with
+# drawn shapes (desktop/constellation.py). Rook takes it from the stream and stages it, and it never reaches speech,
+# panel or log. A mark ends at "}", a newline or the text's end; while it is still open at the end of the streamed
+# text, the speech waits. A mark longer than DIAGRAM_HOLD characters is not one: only its "{diagram" goes, and its
+# words are spoken. The hold leaves room for a graph and a few short shapes.
+DIAGRAM_HOLD = 16000
 DIAGRAM_MARK = re.compile(r"\{\s*diagram\b([^{}\n]{0,%d})(?:\}|\n|\Z)\s*" % DIAGRAM_HOLD, re.IGNORECASE)
 DIAGRAM_OPENER = re.compile(r"\{\s*diagram\b\s*", re.IGNORECASE)
 # With no marks, a scene's steps take turns while Rook speaks: each holds the speech's length shared by the steps,
@@ -440,6 +441,9 @@ MEDIA_MAGIC = ((b"\x89PNG\r\n\x1a\n", 0, ".png"), (b"\xff\xd8\xff", 0, ".jpg"), 
 # How long a show waits for the overlay to say it shows the file, or why not.
 SHOW_SECONDS = 30
 RENDER_SECONDS = 10  # How long a render request waits for the overlay's answer; it takes about 10 ms.
+# The answer to the old scene tool: the filament diagram replaced it (2026-11-27).
+SCENE_GONE = ("show_scene and show_step are gone. Call show_diagram with a graph such as \"browser > dns > server\", or "
+              "start your answer with the {diagram} mark.")
 # The longest a staged scene waits for Rook's voice. Then it shows, or it drops if Rook is dark or the owner is away.
 STAGE_SECONDS = 20
 # The overlay's states of a turn under way. A scene holds through them, and a reloaded overlay gets them again.
@@ -714,14 +718,19 @@ def unmarked(text):
 
 
 def name_marks(spoken, names, seen):
-    """Step marks for a diagram's nodes: each sentence that names a node for the first time, as a whole word with or
-    without a plural s, starts with that node's {step N}. seen holds the nodes named so far, and grows."""
+    """Step marks for a diagram's nodes: where a sentence names a node for the first time, as a whole word with or
+    without a plural s, that node's {step N} goes just before the name, so a sentence that names several lights them
+    in the order it says them (voice_parts). seen holds the nodes named so far, and grows."""
     out = []
     for sentence in re.split(r"(?<=[.!?])\s+", spoken):
-        new = [k for k, name in enumerate(names) if k not in seen
-               and re.search(rf"(?<!\w){re.escape(name)}s?(?!\w)", sentence, re.IGNORECASE)]
-        seen.update(new)
-        out.append("".join(f"{{step {k + 1}}}" for k in new) + sentence)
+        found = []
+        for k, name in enumerate(names):
+            if k not in seen and (m := re.search(rf"(?<!\w){re.escape(name)}s?(?!\w)", sentence, re.IGNORECASE)):
+                found.append((m.start(), k))
+        seen.update(k for _, k in found)
+        for at, k in sorted(found, reverse=True):
+            sentence = f"{sentence[:at]}{{step {k + 1}}}{sentence[at:]}"
+        out.append(sentence)
     return " ".join(out)
 
 
@@ -1105,14 +1114,31 @@ def prepare_audio_chunks(path, max_bytes=TRANSCRIBE_MAX_BYTES, max_seconds=TRANS
 
 
 def voice_parts(spoken):
-    """Cut spoken text at each sentence that carries a step mark. Return (step or None, text) pairs, marks removed."""
+    """Cut spoken text at each sentence that carries a step mark. Return (step or None, text) pairs, marks removed.
+    Marks side by side light together (a list). Marks at different places in a sentence light in turn as it plays:
+    the step is then a tuple of (share of the text before the mark, step or list) pairs, for Companion.light_in_turn."""
     parts = []
     for sentence in re.split(r"(?<=[.!?])\s+", spoken):
-        marks = [int(m) for m in STEP_MARK.findall(sentence)]  # A sentence that names two nodes lights both.
-        if marks or not parts:
-            parts.append([(marks[0] if len(marks) == 1 else marks) if marks else None, ""])
+        groups, at = [], None  # Each place in the sentence that carries marks, and the marks there.
+        for m in STEP_MARK.finditer(sentence):
+            place = len(unmarked(sentence[:m.start()]).lstrip())
+            if place != at:
+                groups.append((place, []))
+                at = place
+            groups[-1][1].append(int(m.group(1)))
+        if groups or not parts:
+            parts.append([groups, ""])
         parts[-1][1] = (parts[-1][1] + " " + unmarked(sentence)).strip()
-    return [(step, text) for step, text in parts if text]
+    out = []
+    for groups, text in parts:
+        if not text:
+            continue
+        steps = [(place, marks[0] if len(marks) == 1 else marks) for place, marks in groups]
+        if len(steps) > 1:
+            out.append((tuple((min(1.0, place / len(text)), step) for place, step in steps), text))
+        else:
+            out.append((steps[0][1] if steps else None, text))
+    return out
 
 
 # Abbreviations whose full stop never ends a sentence. Title-case ones overlap with plain words.
@@ -2488,6 +2514,7 @@ class Companion:
         self.voice_steps = {}  # speech id: the step to light when it starts to play.
         self.step_loop = None  # (speech id, seconds a step): the steps take turns from when that speech starts.
         self.step_task = None  # The running loop of steps.
+        self.step_left = []  # (share, step) pairs of a playing sentence still to light (light_in_turn).
         self.step_lit = False  # A step lit during speech, so the whole scene shows again when the speech ends.
         self.scene_steps = 0  # The steps of a scene shown in this turn.
         # A new scene waits unseen in the overlay, staged, until the voice starts the speech queued after it.
@@ -3078,7 +3105,13 @@ class Companion:
                   "{diagram How a page loads | browser > dns:globe > server* > page:file}. Use two to eight short "
                   "names. name:icon picks an icon, * marks the main node, > is an arrow, - a plain line, a comma "
                   "fans out, and ; starts another chain. The mark is never spoken, and each node lights as your "
-                  "voice names it.\n"))
+                  "voice names it. The icons are mic, chip, rook, speaker, terminal, clock, mail, phone, file, browser, "
+                  "cloud, code, database, folder, gear, globe, key, lock, queue, robot, server, user, bolt, bulb, "
+                  "coins, drop, flame, house, laptop, magnifier, message and wifi. When no icon fits a node, draw it "
+                  "in a third section of SVG paths, with ; between them: {diagram Launch | pad > rocket* | rocket: "
+                  "M0-10C4-6 4 2 3 6H-3C-4 2-4-6 0-10ZM-4 1-7 7H-3M4 1 7 7H3}. The grid is viewBox -12 -12 24 24, "
+                  "centred on 0, y down. Draw one clear outline in a few strokes, with no fills or text. Keep details "
+                  "2 units apart and points within 10.5 of the centre.\n"))
         if self.beats_started:
             prompt = apply_beats_prompt(prompt)
         if await asyncio.to_thread(never_onboarded):  # A new install: the person's first press leads into setup.
@@ -3121,7 +3154,7 @@ class Companion:
         game = self.game and uv  # --wow
         start = {"t3": T3_START if t3 else (), "wow": WOW_START if game else (),
                  **{spec["name"]: spec["eager_tools"] for spec in plugin_loader.servers() if spec["name"] in servers}}
-        later = ((["the render tools show_diagram, show_scene, show_step and clear_scene"] if uv else [])
+        later = ((["the render tools show_diagram and clear_scene"] if uv else [])
                  + (["the other T3 tools"] if t3 else []) + (["the other wow game-data tools"] if game else []))
         setup = self.name_skills(self.harness.setup(start, later, self.game))
         if replay:
@@ -4316,6 +4349,15 @@ class Companion:
         self.step_lit = step != 0
         self.show(None, render={"id": "voice", "step": step})  # The overlay drops a step its scene lacks.
 
+    async def light_in_turn(self, seconds):
+        """Light each (share, step) in step_left, of a sentence that just started playing, at its share of its seconds.
+        What is still waiting stays in step_left, so stop_loop lights it at once: no named node is ever skipped."""
+        done = 0.0  # step_left was set with the task: a stop before it runs leaves nothing to light twice.
+        while self.step_left:
+            await asyncio.sleep(max(0.0, self.step_left[0][0] * seconds - done))
+            done = self.step_left[0][0] * seconds
+            self.light_step(self.step_left.pop(0)[1])
+
     async def loop_steps(self, seconds):
         step = 0
         while self.scene_steps:  # A new turn or a clear ends it.
@@ -4325,6 +4367,9 @@ class Companion:
 
     def stop_loop(self):
         self.step_loop = None
+        for _, step in getattr(self, "step_left", ()):  # A sentence cut short by the next one: its names light now.
+            self.light_step(step)
+        self.step_left = []
         if self.step_task:
             self.step_task.cancel()
             self.step_task = None
@@ -4371,7 +4416,7 @@ class Companion:
 
     async def debug_replay(self, tape):
         """Play the recorded turn again for a video: a short thinking phase, its tool forms in order with time
-        compressed, its exact speech, and its diagram, scene or media. It sends nothing to the agent and runs no tool or
+        compressed, its exact speech, and its diagram or media. It sends nothing to the agent and runs no tool or
         send: it only drives the overlay and the voice, so the agent's conversation never learns of it."""
         self.replay_rec, self.turn_timing = None, None
         self.scene_steps, self.diagram_names, self.diagram_seen = 0, (), frozenset()
@@ -4672,6 +4717,10 @@ class Companion:
 
     async def read_voice(self, voice):
         async for message in messages(voice.stdout):
+            if message.get("type") == "warm":  # A silent medium voice warm-up ended.
+                self.log("medium_warm", request=message.get("request"), seconds=message.get("seconds"),
+                         error=message.get("error"))
+                continue
             if message.get("id") in self.probes:
                 self.probes.pop(message["id"])[1].set_result(message)
                 continue
@@ -4728,7 +4777,12 @@ class Companion:
                     self.reveal_scene(self.staged)
                 if (step := self.voice_steps.pop(message.get("id"), None)) is not None:
                     self.stop_loop()  # A mark wins over the loop.
-                    self.light_step(step)
+                    if isinstance(step, tuple):  # Several names in one sentence: each lights as the voice says it.
+                        self.step_left = list(step)
+                        self.step_task = self.loop.create_task(
+                            self.light_in_turn(len(text or "") * self.speech_rate))
+                    else:
+                        self.light_step(step)
                 elif self.step_loop and self.step_loop[0] == message.get("id"):
                     self.step_task = self.loop.create_task(self.loop_steps(self.step_loop[1]))
                     self.step_loop = None
@@ -4860,21 +4914,17 @@ class Companion:
         send(self.overlay, {"answers": answers[-10:]})
 
     def send_font(self, saved=None):
-        """Tell the overlay which font to show Rook's text in, which dust its light theme draws, how diagrams enter and
-        dance, and that Rook is dark when it is. With no fonts.json it keeps its usual font."""
+        """Tell the overlay which font to show Rook's text in, which dust its light theme draws, and that Rook is dark
+        when it is. With no fonts.json it keeps its usual font."""
         if saved is None:
             saved = relay.read_settings()[0]
         font, dust = relay.font_in_force(saved)[0], relay.light_dust_in_force(saved)[0]
         theme_pack = relay.theme_pack_in_force(saved)[0]
-        entrance = relay.diagram_entrance_in_force(saved)[0]
-        dance = relay.diagram_dance_in_force(saved)[0]
         stage = relay.stage_in_force(saved)[0]
-        if self.overlay and self.overlay.returncode is None and (font or dust or theme_pack or entrance or dance or self.dark or self.held_waiting):
+        if self.overlay and self.overlay.returncode is None and (font or dust or theme_pack or self.dark or self.held_waiting):
             waiting = ("TIMER WAITING" if self.held_waiting["kind"] == "timer" else "WAITING") if self.held_waiting else ""
             send(self.overlay, {**({"font": font} if font else {}), **({"light_dust": dust} if dust else {}),
                                 **({"pack": theme_pack} if theme_pack else {}),
-                                **({"diagram_entrance": entrance} if entrance else {}),
-                                **({"diagram_dance": dance} if dance else {}),
                                 "stage": stage == "on",
                                 **({"dark": True} if self.dark else {}),
                                 **({"waiting": waiting} if waiting else {})})
@@ -4915,8 +4965,6 @@ class Companion:
             font, source = relay.font_in_force(saved)
             dust, dust_source = relay.light_dust_in_force(saved)
             theme_pack, theme_source = relay.theme_pack_in_force(saved)
-            entrance, entrance_source = relay.diagram_entrance_in_force(saved)
-            dance, dance_source = relay.diagram_dance_in_force(saved)
             stage, stage_source = relay.stage_in_force(saved)
             listen, listen_source = relay.listen_after_in_force(saved)
             st_mode, st_source = relay.smart_turn_in_force(saved)
@@ -4954,8 +5002,6 @@ class Companion:
                                              "font": {"value": font, "source": source},
                                              "light_dust": {"value": dust, "source": dust_source},
                                              "theme": {"value": theme_pack, "source": theme_source},
-                                             "diagram_entrance": {"value": entrance, "source": entrance_source},
-                                             "diagram_dance": {"value": dance, "source": dance_source},
                                              "stage": {"value": stage, "source": stage_source},
                                              "listen_after": {"value": listen, "source": listen_source},
                                              "smart_turn": {"value": st_mode, "source": st_source},
@@ -5059,8 +5105,6 @@ class Companion:
             return {"ok": True, "settings": {**values, "font": relay.font_in_force(saved)[0],
                                              "light_dust": relay.light_dust_in_force(saved)[0],
                                              "theme": relay.theme_pack_in_force(saved)[0],
-                                             "diagram_entrance": relay.diagram_entrance_in_force(saved)[0],
-                                             "diagram_dance": relay.diagram_dance_in_force(saved)[0],
                                              "stage": relay.stage_in_force(saved)[0],
                                              "listen_after": relay.listen_after_in_force(saved)[0],
                                              "smart_turn": relay.smart_turn_in_force(saved)[0],
@@ -5256,32 +5300,31 @@ class Companion:
         return await self.present(path, title, data.get("source"))
 
     async def render_request(self, body):
-        """The render tool (desktop/render_tool.py): show a scene, light a step, or clear. The overlay checks the scene
-        before it draws anything, and answers with every problem, or with what shows."""
+        """The render tool (desktop/render_tool.py): show a diagram, light a step, or clear. The overlay answers with
+        what shows, or why nothing does."""
         try:
             data = json.loads(body)
         except ValueError:
             data = None
         if not isinstance(data, dict):
-            return {"ok": False, "error": "A render request needs a scene, a step, or clear."}
+            return {"ok": False, "error": "A render request needs a diagram, a step, or clear."}
+        if "scene" in data:  # The old scene tool, from an old session or a stale tool list.
+            return {"ok": False, "error": SCENE_GONE}
         if not (self.overlay and self.overlay.returncode is None):
             return {"ok": False, "error": "The overlay is not running, so nothing can show."}
         self.render_count += 1
         key = str(self.render_count)
         waiter = self.render_waiters[key] = self.loop.create_future()
         diagram = data.get("diagram") if isinstance(data.get("diagram"), dict) else None
-        if "scene" in data or diagram or data.get("clear"):  # The overlay drops a staged scene for each.
+        if diagram or data.get("clear"):  # The overlay drops a staged scene for each.
             self.staged = self.staged_item = None
-        self.show(None, render={**data, "id": key, **({"stage": True} if "scene" in data or diagram else {})})
+        self.show(None, render={**data, "id": key, **({"stage": True} if diagram else {})})
         try:
             answer = await asyncio.wait_for(waiter, RENDER_SECONDS)
         except TimeoutError:
-            answer = {"ok": False, "error": "The overlay did not answer. It may still show the scene."}
-            if "scene" in data:  # A late bake must not wait staged in the overlay.
-                self.show(None, render={"reveal": key, "drop": True})
+            answer = {"ok": False, "error": "The overlay did not answer. It may still show the diagram."}
         finally:
             self.render_waiters.pop(key, None)
-        scene = data.get("scene") if isinstance(data.get("scene"), dict) else {}
         if answer.get("ok") and ("step" in data or data.get("clear")):
             self.stop_loop()  # Rook's own step or clear ends the loop of steps.
         if answer.get("ok") and diagram:
@@ -5290,19 +5333,13 @@ class Companion:
             self.scene_steps, self.diagram_names, self.diagram_seen = len(nodes), [n["label"] for n in nodes], set()
             self.staged = key
             self.loop.call_later(STAGE_SECONDS, self.reveal_scene, key, True)
-        elif answer.get("ok") and (scene or data.get("clear")):
-            self.scene_steps, self.diagram_names = len(scene.get("steps") or ()), ()
-            if scene:  # Staged: the voice's next speech, the turn's end, or the timeout reveals it.
-                self.staged = key
-                self.loop.call_later(STAGE_SECONDS, self.reveal_scene, key, True)
-            else:
-                self.scene_at = None
+        elif answer.get("ok") and data.get("clear"):
+            self.scene_steps, self.diagram_names = 0, ()
+            self.scene_at = None
         if answer.get("ok"):
             self.replay_note("render", data)
         self.log("render", action="clear" if data.get("clear") else "step" if "step" in data else
-                 "diagram" if diagram else "scene",
-                 ok=bool(answer.get("ok")), name=scene.get("name"), step=data.get("step"),
-                 problems=len(answer.get("errors") or ()) or None)
+                 "diagram", ok=bool(answer.get("ok")), step=data.get("step"))
         return answer
 
     def overlay_off(self):
@@ -6318,6 +6355,8 @@ class Companion:
         self.recording_released = released
         self.hush_hold = True  # A video Rook paused stays paused while the owner talks, and through the reply.
         self.stop_voice()
+        if self.voice and self.voice.returncode is None:  # An idle medium voice server wakes while the owner talks.
+            send(self.voice, {"type": "warm"})
         self.capture_finished.clear()
         gen = self.recording_gen = self.recording_gen + 1
         self.level, self.level_peak = 0, None
@@ -8719,11 +8758,20 @@ def check_steps():
     assert unmarked("{diagram Web | a > b, c} One. {step 2}Two.") == "One. Two."
     assert unmarked(spoken_lead("{diagram a > b}\n\nOne.\n\nWritten.")) == ""  # Streamed, the mark is taken first.
     assert voice_parts("{step 1}{step 2}One. Two.") == [([1, 2], "One. Two.")]
+    # The old scene tool, from an old session or a stale tool list, gets a plain refusal that names show_diagram.
+    gone = asyncio.run(Companion.render_request(None, json.dumps({"scene": {"name": "engine"}})))
+    assert gone == {"ok": False, "error": SCENE_GONE} and "show_diagram" in SCENE_GONE, gone
     # A mark left open at the end of the turn, or ended by a newline, never reaches speech, panel or log.
     assert unmarked("One. {diagram a > b") == "One. " and unmarked("{diagram a > b\nOne.") == "One."
     assert spoken_lead(unmarked("{diagram a > b, c\n\nOne.\n\nWritten.")) == "One."
     assert name_marks("The browsers ask. DNS answers the browser. Done.", ["browser", "dns"], set()) == \
-        "{step 1}The browsers ask. {step 2}DNS answers the browser. Done."
+        "The {step 1}browsers ask. {step 2}DNS answers the browser. Done."
+    # One sentence naming several nodes lights them in the order it says them, each at its place in the sentence.
+    one = name_marks("You draw your bow, mark the boar, and kill the boss.", ["boss", "bow", "boar"], set())
+    assert one == "You draw your {step 2}bow, mark the {step 3}boar, and kill the {step 1}boss.", one
+    (steps, text), = voice_parts(one)
+    assert [s for _, s in steps] == [2, 3, 1] and steps[0][0] < steps[1][0] < steps[2][0] < 1, steps
+    assert text == "You draw your bow, mark the boar, and kill the boss."
     assert name_marks("A browsing session.", ["browser"], set()) == "A browsing session."  # Whole words only.
     # Search commands and WoW waypoints show the overlay's find form.
     assert [bash_activity(c) for c in ("rg foo", "cd x && fd -e py", "sudo plocate rook", "ps aux | grep rook")] == [
@@ -8780,7 +8828,7 @@ def check_steps():
         await play(0)
         assert lit == [1, 2, 3, 1, 0], lit
         # A diagram mark split across chunks is held until it closes, staged, and never spoken. Each sentence lights
-        # the nodes it names first, both at once when it names two, and no loop runs.
+        # the nodes it names first, in the order it names them, and no loop runs.
         lit.clear(); sent.clear()
         STEP_LOOP_SECONDS = 3.0
         c.__dict__.update(warming=False, latest_turn="t", pending_turns={"t"}, render_count=0, scene_steps=0)
@@ -8798,17 +8846,24 @@ def check_steps():
         for item in range(2):
             await play(item, "start")
             await play(item)
-        assert lit == [None, "1", [1, 2], 3, 0], lit
+        assert lit == [None, "1", 1, 2, 3, 0], lit
         c.stream_text = "{diagram a > b\nHello there."  # A newline closes a mark left open.
         c.take_diagram()
         assert c.stream_text == "Hello there." and c.diagram_names == ["a", "b"]
         c.stream_text = "{diagram a > b} {diagram c > d}Hi there."  # Two marks in one chunk: both go, the last shows.
         c.take_diagram()
         assert c.stream_text == "Hi there." and c.diagram_names == ["c", "d"] and c.staged == "4", c.stream_text
-        long = "{diagram " + "word " * 130 + "end. More."  # Past DIAGRAM_HOLD it is no mark: its words are spoken.
+        shaped = "{diagram Launch | pad > rocket* | rocket: " + "M0-10C4-6 4 2 2 6H-2C-4 2-4-6 0-10Z " * 20
+        c.stream_text = shaped  # A long mark with drawn shapes, still open: the speech waits for its end.
+        c.take_diagram()
+        assert c.stream_text == shaped and len(shaped) > 700
+        c.stream_text += "}Off it goes."
+        c.take_diagram()
+        assert c.stream_text == "Off it goes." and c.diagram_names == ["pad", "rocket"] and c.staged == "5"
+        long = "{diagram " + "word " * (DIAGRAM_HOLD // 5 + 50) + "end. More."  # Past DIAGRAM_HOLD it is no mark: its words are spoken.
         c.stream_text = long
         c.take_diagram()
-        assert c.stream_text == long[len("{diagram "):] and c.staged == "4", c.stream_text[:40]
+        assert c.stream_text == long[len("{diagram "):] and c.staged == "5", c.stream_text[:40]
         c.stream_text, c.latest_turn = "{diagram a > b} Hi.", "old"  # Another turn's text never stages.
         c.take_diagram()
         assert c.stream_text == "{diagram a > b} Hi." and unmarked(c.stream_text) == "Hi."
@@ -10208,7 +10263,7 @@ def check_agent():
                                             ("Bash", {"command": "ls; rm x"}, True), ("Bash", {"command": "ls $(rm x)"}, True),
                                             ("Bash", {"command": "python3 desktop/relay.py timer 5m tea"}, True),
                                             ("Write", {}, True), ("Edit", {}, True), ("mcp__t3__t3_thread_send", {}, True),
-                                            ("mcp__render__show_scene", {}, True), ("Bash", {}, True), ("Unknown", None, True)):
+                                            ("mcp__render__show_diagram", {}, True), ("Bash", {}, True), ("Unknown", None, True)):
                     assert tool_changes(name, data) is changes, (name, data)
                 # Point 2: a bare stop while a turn runs, with only a read started: the turn is cut at once, its
                 # speech stops, nothing more goes to the agent, and nothing is said.
@@ -11397,7 +11452,7 @@ def check_speech():
                 await asyncio.sleep(0)
             voice.feed_eof()
             await reader
-            assert lit == [None, "1", [1, 2], 3, 0], (shape, lit)
+            assert lit == [None, "1", 1, 2, 3, 0], (shape, lit)
             response = [fields for event, fields in rows if event == "response"][-1]
             assert "{" not in response["text"] and "diagram" not in response["spoken"], response
 
@@ -15527,7 +15582,7 @@ def check_phone():
                    ("mcp__t3__t3_thread_send", {"threadId": relay.BUILD_THREAD, "message": "BRIEF-SECRET"}),
                    ("mcp__t3__t3_thread_send", {"threadId": "thread-halo", "message": "BRIEF-SECRET"}),
                    ("mcp__t3__t3_thread_launch", {"title": "Research the dust", "message": "BRIEF-SECRET"}),
-                   ("mcp__render__show_scene", {"scene": {"title": "SCENE-SECRET"}}),
+                   ("mcp__render__show_diagram", {"graph": "SCENE-SECRET > b"}),
                    ("Bash", {"command": f"/usr/bin/python {ROOT}/desktop/relay.py timer set 5m tea"}),
                    ("ToolSearch", {"query": "select:x"}),
                    "Here is the final answer, in full.")
@@ -18783,7 +18838,7 @@ def check_desktop():
             turn_lock=asyncio.Lock(), pending_lock=asyncio.Lock(),
             recording=False, recording_task=None, recording_started=asyncio.Event(),
             capture=None, capture_finished=asyncio.Event(), level=0.0,
-            talking=lambda: False, voice_id=None, voice_texts={},
+            talking=lambda: False, voice=None, voice_id=None, voice_texts={},
             voice_settings={"voice_volume": 0.5}, last_key=0.0, last_request=0.0,
             last_matt_wall=0.0, matt_turn_seq=0, restart_grant=None,
             restart_wait=None, restart_cancelled=set(), cut_at=0.0,
@@ -18941,12 +18996,23 @@ def check_desktop():
                 start_recording=lambda: "cap",
                 stop_recording=lambda cap: SimpleNamespace(text="Pull check.", loaded_now=False),
             )
+            to_voice = []
+            c_rec.voice = SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=to_voice.append))
             rel = asyncio.Event()
             rec_task = asyncio.create_task(c_rec.record(rel))
             await asyncio.sleep(0.05)
             rel.set()
             await rec_task
             assert sent_rec and sent_rec[0][0].startswith("Mode: World of Warcraft."), sent_rec
+            # The mic open asks speech.py for one warm-up, and the warm-up's row reaches the turn log.
+            assert [json.loads(line) for line in to_voice] == [{"type": "warm"}], to_voice
+            warm_rows, warm_out = [], asyncio.StreamReader()
+            c_rec.probes, c_rec.renders = {}, {}
+            c_rec.log = lambda event, **fields: warm_rows.append((event, fields))
+            warm_out.feed_data(b'{"type": "warm", "request": "ab12cd34", "seconds": 1.84, "error": null}\n')
+            warm_out.feed_eof()
+            await c_rec.read_voice(SimpleNamespace(stdout=warm_out))
+            assert warm_rows == [("medium_warm", {"request": "ab12cd34", "seconds": 1.84, "error": None})], warm_rows
 
             # An empty press stays silent, except when the recording is pure digital silence: then the microphone line,
             # at most once in ten minutes.

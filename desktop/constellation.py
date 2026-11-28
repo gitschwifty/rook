@@ -3,6 +3,8 @@ Rook's own grains build, light and carry home (see filament.py).
 
 The model writes {diagram TITLE | GRAPH} at the start of its answer, for example
     {diagram How a web page loads | browser > dns:globe > server* > data:database > page:file}
+and may add a third section that draws a node's own shape as SVG path data on the icon grid (filament.shape):
+    {diagram Launch | pad > rocket* | rocket: M0-10C4-6 4 2 3 6H-3C-4 2-4-6 0-10ZM-4 1-7 7H-3M4 1 7 7H3}
 parse() reads the line and never refuses. layout() places the nodes as a star, a ring, a chain or layers, with threads
 whose ends keep an even gap from each glyph and names that keep off every thread. build() gives a fixed budget of grain
 records, and Constellation turns them into the presence path's targets each frame. Pure Python, with no GTK: the
@@ -22,6 +24,7 @@ BUDGET = 1600  # Grains while a constellation shows, whatever its size.
 # gather on the lit node. Once a line has drawn on, its grains go dark: the line itself is the filament layer.
 GLYPH_SHARE, THREAD_SHARE = 0.88, 0.07
 NODES_MAX, LINKS_MAX, LABEL_MAX, TITLE_MAX = 8, 12, 16, 60
+MARK_TEXT = 16000  # A mark's characters read: a guard against a runaway one, never a limit on a drawing.
 GAP = 13.0  # px from a glyph's circle to its thread's end, the same at every end.
 MIN_THREAD = 56.0  # px: the shortest thread.
 WIDTH_MAX = 700.0  # px: the widest layout, names included.
@@ -32,7 +35,7 @@ RAMP, RUN = 0.35, 0.6  # s: a node's light ramp, and its incoming thread's light
 STAGGER, LAND = 0.07, 0.55  # s: between nodes leaving Rook, and each node's flight.
 NAME_FADE = 0.45  # s
 DUST_FADE, HANDBACK = 0.45, 0.25  # s: a node's grains fade as its line draws on, and come back at the exit.
-SPARKS, FLOW = 34, 5  # Grains that gather on a lit node, and motes that run along a lit thread.
+SPARKS = 34  # Spark records per constellation; they stay dark (the lit node glows in its filament line).
 
 ICONS = frozenset(filament.ICONS) - {"dot"}  # Only icons the filament set draws; any other name is a ring.
 SYNONYMS = {
@@ -73,16 +76,23 @@ def guess_icon(label):
     return None
 
 
-def parse(line):
+def _clean(label):
+    return " ".join(label.split()).strip(" '\"`.<>()[]")
+
+
+def parse(line, shapes=None):
     """Return (title, nodes, links, repairs) for a mark's inside or a whole mark. nodes are dicts with label, icon and
-    lead, in the order the line first names them. links are (a, b, arrow) index triples. It never refuses: what it
-    cannot read is dropped or guessed, and each repair is a sentence for the builders' log, never for the model."""
+    lead, in the order the line first names them. links are (a, b, arrow) index triples. A third section after a
+    second "|", "name: PATH; name: PATH", and shapes, a {name: PATH} dict, give nodes shapes drawn as SVG path data
+    (filament.shape), one for every node. It never refuses: what it cannot read is dropped or guessed, and each repair
+    is a sentence for the builders' log, never for the model."""
     repairs = []
-    text = (line or "")[:2000].strip()  # The arrow pattern backtracks on long runs of spaces: keep it short.
+    text = (line or "")[:MARK_TEXT].strip()  # A safety ceiling; timed, a hostile mark this long parses in under 10 ms.
     whole = MARK.fullmatch(text)
     if whole:
         text = whole[1]
     title, graph = text.split("|", 1) if "|" in text else ("", text)
+    graph, drawn = graph.split("|", 1) if "|" in graph else (graph, "")
     title = " ".join(title.split())
     if len(title) > TITLE_MAX:
         title = title[:TITLE_MAX].rstrip()
@@ -92,7 +102,7 @@ def parse(line):
     def node(token):
         lead = "*" in token
         label, _, icon = token.replace("*", "").partition(":")
-        label = " ".join(label.split()).strip(" '\"`.<>()[]")
+        label = _clean(label)
         if not label:
             if token.strip():
                 repairs.append(f"dropped {token.strip()!r}")
@@ -138,6 +148,18 @@ def parse(line):
         if nodes or graph.strip():
             repairs.append("fewer than two nodes: nothing drawn")
         return title, [], [], repairs[:20]
+    wanted = [entry.partition(":")[::2] for entry in drawn.split(";") if entry.strip()]
+    if isinstance(shapes, dict):
+        wanted += [(str(k), str(v)) for _, (k, v) in zip(range(NODES_MAX), shapes.items())]
+    for name, path in wanted:
+        k = index.get(_clean(name.replace("*", ""))[:LABEL_MAX].rstrip().casefold())
+        if k is None:
+            repairs.append(f"a shape for no node {name.strip()[:LABEL_MAX]!r}")
+        else:
+            icon, notes = filament.shape(path)
+            repairs += [f"shape {nodes[k]['label']!r}: {note}" for note in notes]
+            if icon:  # A path that draws nothing leaves the node its icon or ring.
+                nodes[k]["icon"] = icon
     return title, nodes, links, repairs[:20]
 
 
@@ -481,8 +503,8 @@ class Constellation:
     """One laid-out constellation: its light state, the grains' per-frame targets, and the filament layer's state.
 
     The drawing is the filament layer (lines()). The grains only move: they fly out from Rook and land on each icon's
-    strokes, go dark as its line draws on, run along a thread as its node lights, gather on the lit node as sparks,
-    and light again to carry the drawing home at the exit (end()). targets() recomputes only what moves, so a settled
+    strokes, go dark as its line draws on, and light again to carry the drawing home at the exit (end()). Lighting a
+    node is the lines' work alone: no loose grain flutters over them. targets() recomputes only what moves, so a settled
     constellation costs a few grains a frame."""
 
     def __init__(self, plan, nodes, recs):
@@ -592,7 +614,7 @@ class Constellation:
         if dy != self.dy:
             self.dy, self.drawn = dy, {}
         tx, ty, tb, tz = self.tx, self.ty, self.tb, self.tz
-        recs, pos, out = self.recs, self.plan["pos"], self._out(now)
+        recs, pos = self.recs, self.plan["pos"]
         back = 0.0 if self.ending is None else _smooth((now - self.ending) / HANDBACK)
         for k in range(self.n):
             end = STAGGER * k + 0.12 + LAND
@@ -616,69 +638,23 @@ class Constellation:
             for i in self.by_node[k]:
                 _, _, ox, oy, w, _ = recs[i]
                 tx[i], ty[i], tb[i], tz[i] = px + ox, py + oy, level * w, 0.0
-        for e, (a, _, arrow) in enumerate(self.plan["links"]):
-            hot, _, run = self._link(e, now)
-            pts, idx = self.curves[e], self.by_link[e]
-            if hot is None or out <= 0.0:  # Dark, waiting at the thread's start or on it.
-                if self.drawn.get(("l", e)) is not None:
-                    continue
-                self.drawn[("l", e)] = True
-                for j, i in enumerate(idx):
-                    x, y = _on(pts, 0.0 if j < 3 + FLOW else recs[i][2])
-                    tx[i], ty[i], tb[i], tz[i] = x, y + dy, 0.0, 0.0
+        for e in range(len(self.plan["links"])):  # The threads' grains wait dark on them: the lines carry the light.
+            if self.drawn.get(("l", e)):
                 continue
-            self.drawn[("l", e)] = None
-            back_run = hot == a and not arrow  # A plain line lit at its start runs back.
-            since = now - self.lit_at
-            flow, ramp = since * 70.0 / self.lengths[e], _smooth((since - 0.3) / 0.4) * out
-            for j, i in enumerate(idx[:3 + FLOW]):
-                if j < 3:  # The head of the light: a small knot of grains, while the light runs.
-                    u, bright = run, (1.4 * out if run < 1.0 else 0.0)
-                else:  # Then motes flow along it toward the node it lights, dark while they wrap round.
-                    u = (flow + (j - 3) / FLOW) % 1.0
-                    bright = 0.9 * math.sin(math.pi * u) * ramp if 0.1 < u <= run else 0.0
-                x, y = _on(pts, 1.0 - u if back_run else u)
-                tx[i], ty[i], tb[i], tz[i] = x, y + dy, bright, 0.0
-        self._sparks(now, dy, out)
+            self.drawn[("l", e)] = True
+            for i in self.by_link[e]:
+                x, y = _on(self.curves[e], recs[i][2])
+                tx[i], ty[i], tb[i], tz[i] = x, y + dy, 0.0, 0.0
+        if not self.drawn.get("s"):  # So do the sparks: a lit node glows in its own line, never in loose grains.
+            self.drawn["s"] = True
+            for i in self.sparks:
+                tb[i] = 0.0
         return tx, ty, tb, tz
 
-    def _sparks(self, now, dy, out):
-        """When a node lights, sparks from round it gather onto its strokes and flare; then two glints run round it."""
-        tx, ty, tb, tz, recs = self.tx, self.ty, self.tb, self.tz, self.recs
-        k = self.focal
-        since = now - self.lit_at
-        if k is None or out <= 0.0:
-            if self.drawn.get("s") != "dark":
-                self.drawn["s"] = "dark"
-                for i in self.sparks:
-                    tb[i] = 0.0
-            return
-        px, py, rr = self.plan["pos"][k][0], self.plan["pos"][k][1] + dy, self.plan["r"][k]
-        u, name = rr * filament.GRID, self.icons[k]
-        settled = since > 1.1
-        if self.drawn.get("s") != (k, self.lit_at, settled):
-            self.drawn["s"] = (k, self.lit_at, settled) if settled else None
-            q = _smooth(since / 0.65)
-            flare = 1.0 if since < 0.65 else max(0.0, 1.0 - (since - 0.65) / 0.45)
-            fade_in = _smooth((since - 0.1) / 0.25)  # Dark while the springs carry them over from the last node.
-            for j, i in enumerate(self.sparks[2:SPARKS]):
-                _, _, ang, reach, share, _ = recs[i]
-                gx, gy = filament.point_at(name, share)
-                swirl = (1.0 - q) * 0.9
-                sx, sy = px + rr * reach * math.cos(ang + swirl), py + 0.8 * rr * reach * math.sin(ang + swirl)
-                tx[i], ty[i] = sx + (px + gx * u - sx) * q, sy + (py + gy * u - sy) * q
-                tb[i], tz[i] = 1.1 * (0.25 + 0.75 * q) * flare * fade_in * out, 0.0
-            for i in self.sparks[SPARKS:]:
-                tx[i], ty[i], tb[i] = px, py, 0.0
-        glint = _smooth((since - 0.65) / 0.5) * out
-        for j, i in enumerate(self.sparks[:2]):
-            gx, gy = filament.point_at(name, 0.16 * since + 0.5 * j)
-            tx[i], ty[i], tb[i], tz[i] = px + gx * u, py + gy * u, 1.2 * glint, 0.0
 
-
-def make(line, measure=_estimate, budget=BUDGET, measure_title=None):
+def make(line, measure=_estimate, budget=BUDGET, measure_title=None, shapes=None):
     """parse, layout, finish and build in one: (title, nodes, Constellation or None, repairs)."""
-    title, nodes, links, repairs = parse(line)
+    title, nodes, links, repairs = parse(line, shapes)
     if not nodes:
         return title, nodes, None, repairs
     plan = finish(layout(nodes, links, measure), title, measure_title or measure)
@@ -712,6 +688,23 @@ def _check():
     started = time.perf_counter()  # Long runs of spaces stay fast, and the repairs stay few.
     t, n, links, rep = parse("a" + " " * 200_000 + "b > c")
     assert time.perf_counter() - started < 0.5 and len(parse(", ".join(f"x{k}:bad" for k in range(99)))[3]) <= 20
+    # Drawn shapes: the third section binds each path to its node by name, and the graph parses as before.
+    heart = "M0 9C-6 4-10 0-10-4A5 5 0 0 1 0-6A5 5 0 0 1 10-4C10 0 6 4 0 9Z"
+    plain = parse("Love | you > Heart* > page:file")
+    t, n, links, rep = parse(f"Love | you > Heart* > page:file | heart: {heart}; PAGE: M-5-8H5V8H-5Z; ghost: M0 0L1 1")
+    assert (t, [x["label"] for x in n], links) == (plain[0], [x["label"] for x in plain[1]], plain[2])
+    assert n[0]["icon"] == "user" and n[1]["lead"]
+    assert n[1]["icon"] == filament.shape(heart)[0] and n[2]["icon"].startswith("~") and len(rep) == 1, rep
+    assert parse(f"{{diagram x | a > b | b: {heart}}}")[1][1]["icon"].startswith("~")  # A whole mark too.
+    assert parse("x | a > b", {"a": heart, "b": "M0 0L4 4"})[1][0]["icon"] == filament.shape(heart)[0]
+    t, n, _, rep = parse("x | a > b | a: nonsense; b: M5 5")  # A path that draws nothing keeps the icon or ring.
+    assert [x["icon"] for x in n] == [None, None] and rep
+    many = "; ".join(f"n{k}: M0 0L{k} 6" for k in range(NODES_MAX))  # Every node may draw its own shape.
+    t, n, _, rep = parse("x | " + " > ".join(f"n{k}" for k in range(NODES_MAX)) + " | " + many)
+    assert all(x["icon"].startswith("~") for x in n) and not rep, rep
+    assert parse("x | a > b | ")[1] == parse("x | a > b")[1]
+    con = make(f"x | a > b | a: {heart}")[2]
+    assert con.icons[0].startswith("~") and len(glyph_points(con.nodes[0]["icon"], 50)) == 50
 
     def check(line, kind):
         title, nodes, con, _ = make(line)
@@ -769,7 +762,8 @@ def _check():
     assert con.focal == 1 and st[12 + 3] > st[24 + 3] + 0.3  # Lit, and white-hot:
     assert all(abs(a - b) < 1e-6 for a, b in zip(st[12:15], filament.HOT))
     assert st[12 * 3 + 5] == 1.0 and st[12 * 4 + 5] == -1.0  # The thread into b has run its light; b to c has none.
-    assert sum(1 for i in con.sparks if con.tb[i] > 0) >= SPARKS - 2  # The sparks gather on b.
+    lit = [i for i in con.sparks + [i for e in con.by_link for i in e] if con.tb[i] > 0]
+    assert not lit, lit  # Lighting b lights no loose grain: the lines alone carry the light.
     con.light(3, 5.0)
     con.light([1, 2], 6.0)
     assert con.lit == {0, 1} and con.focal == 1 and 2 in con.known
