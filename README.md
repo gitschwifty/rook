@@ -48,30 +48,9 @@ Hold the talk key, speak, and let go. Some examples:
 - "Pause the video." or "Play the music." Rook controls your media players.
 - "Change your voice." or "Talk a bit faster." Rook changes its own settings.
 - "Go dark for an hour." Rook goes quiet, takes no screenshots, and holds its messages until it comes back.
-- "Save this to Obsidian. Try the west entrance on the next run." The optional Obsidian plugin appends the note to your vault.
 - "Stop." Rook stops what it is saying.
 
 Rook answers in short spoken sentences. It shows longer answers as text on the screen.
-
-### Obsidian dictation
-
-Enable the optional Obsidian plugin with `relay.py plugin enable obsidian` and restart Rook. In Rook’s config directory, create `obsidian.json` with the absolute path to your vault. Set `folder` to a single folder name at the vault root if you want a name other than `rook`.
-
-```json
-{"vault": "/path/to/your/vault", "folder": "rook"}
-```
-
-Say “Save this to Obsidian” followed by the note, or run `python3 desktop/relay.py obsidian-note "Your note"`. The plugin appends to `rook/YYYY-MM-DD.md` by default and reserves `daily/` for your own notes. The command also accepts `ROOK_OBSIDIAN_VAULT` and `ROOK_OBSIDIAN_FOLDER` from its environment.
-
-## Request performance
-
-Request performance logging is off by default. Enable it with `relay.py set perf_logging on`. Set `perf_log_path` to a file under Rook’s state directory, such as `diagnostics/perf.jsonl`, or use `default` to restore the default. These settings take effect after restart.
-
-`recogniser_threads`, `tts_threads`, and `smart_turn_threads` control CPU threads for speech recognition, local speech synthesis, and Smart Turn inference respectively. Each accepts 1 to 16. Recognition defaults to 4, and synthesis and Smart Turn default to 2 each. Changes take effect after restart.
-
-The default log is `$XDG_STATE_HOME/rook/perf.jsonl` (normally `~/.local/state/rook/perf.jsonl`). Rook retains one previous generation, `perf.jsonl.1`, with a 2 MiB limit per file. Rows contain stage times, local process CPU time, and sampled peak resident memory. Counters describe the measured processes, can overlap between stages, and cannot measure GPU work or remote tool resource use. On macOS, available system pressure, swap and compressor counters are shared across stages on a 250 ms sampling interval. General events are in `turns.jsonl` in the same state directory. Use the `request_id` to join these logs and request failures on stderr (the default macOS service captures stderr in `~/Library/Logs/rook.err.log`). The trace follows tool calls and approval waits visible to the agent harness. Phone rendering is timed on the service, and playback on the phone is outside its measurements. Rook records up to 128 stage intervals and 128 tool calls per request and counts omitted entries. Turning performance logging off leaves the ordinary event log available.
-
-Run `python3 scripts/benchmark_request_perf.py --sample` with Rook’s Python to compare logging on and off using scratch files and simulated requests. Add `--active-ms 220 --requests 12 --repeats 3` to exercise periodic sampling. The benchmark reports median process CPU time, elapsed time, and peak RSS, and can verify one example across all three logs.
 
 ## What is yours and what ships
 
