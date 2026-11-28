@@ -96,6 +96,36 @@ TRUST = re.compile(r"one you trust|trust (this|the) (folder|files|contents|direc
 APPROVAL = re.compile(r"would you like to run|do you want to (?:run|allow|proceed)|"
                       r"approval (?:required|requested|needed)|requires (?:your )?approval|permission (?:request|required)|"
                       r"approve (?:this|the) (?:command|tool|action)", re.I)
+CODEX_QUESTION_HEADER = re.compile(r"^Question \d+/\d+\b")
+CODEX_QUESTION_FOOTER = re.compile(r"\bto submit (?:answer|all)\b", re.I)
+CODEX_FOLLOWUP_HEADER = re.compile(r"^[1-9]\d* of [1-9]\d*$")
+CODEX_FOLLOWUP_FOOTER = re.compile(r"\b(?:submit|skip|main prompt|next question|prev question)\b", re.I)
+CODEX_QUESTION_QUEUE = re.compile(r"^[?？]\s*[1-9]\d* questions?\b", re.I)
+CODEX_QUESTION_KEYS = re.compile(r"\b(shift\+(?:←|left)|(?:alt|option)\+(?:↑|up))\s+to answer\b", re.I)
+
+
+def codex_question(screen):
+    """Return (opening key, visible question) from Codex's live terminal, or two empty values."""
+    lines = [line.strip() for line in (screen or "").splitlines() if line.strip()]
+    footer = next((index for index in range(len(lines) - 1, max(-1, len(lines) - 5), -1)
+                   if CODEX_QUESTION_FOOTER.search(lines[index])), None)
+    for index in range(len(lines) - 1, -1, -1):
+        if CODEX_QUESTION_HEADER.match(lines[index]) and footer is not None and index + 1 < footer:
+            return None, "\n".join(lines[index:footer])
+        if lines[index] == "Queued follow-up inputs":
+            tail = lines[index + 1:]
+            if tail and CODEX_FOLLOWUP_HEADER.fullmatch(tail[0]):
+                for end in range(len(tail) - 1, 1, -1):
+                    if not CODEX_FOLLOWUP_FOOTER.search(tail[end]):
+                        break
+                    if re.search(r"\bsubmit\b", tail[end], re.I):
+                        return None, "\n".join(tail[:end])
+            if not dialog(screen) and any(CODEX_QUESTION_QUEUE.match(line) for line in tail):
+                hint = CODEX_QUESTION_KEYS.search(" ".join(tail))
+                if hint:
+                    return ("shift+left" if hint[1].lower().startswith("shift") else "alt+up"), None
+            break
+    return None, None
 
 
 def dialog(tail):

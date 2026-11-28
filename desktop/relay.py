@@ -3366,7 +3366,7 @@ if agents is None:
 verb = args[:2]
 if verb == ["agent", "list"]:
     out({"agents": list(agents.values()), "type": "agent_list"})
-if verb in (["agent", "get"], ["agent", "prompt"], ["agent", "read"]) and args[2] not in agents:
+if verb in (["agent", "get"], ["agent", "prompt"], ["agent", "read"], ["agent", "send-keys"]) and args[2] not in agents:
     args[2] = next((name for name, agent in agents.items() if agent.get("pane_id") == args[2]), args[2])
 if verb in (["agent", "get"], ["agent", "prompt"]) and args[2] not in agents:
     err("agent_not_found", "agent target " + args[2] + " not found")
@@ -3380,6 +3380,11 @@ if verb == ["agent", "read"]:  # Like Herdr, only the last --lines lines.
     screen = (state.get("visible_screens", {}).get(args[2], default) if source == "visible" else default).split("\\n")
     print("\\n".join(screen[-int(args[args.index("--lines") + 1]):]))
     sys.exit(0)
+if verb == ["agent", "send-keys"]:
+    if args[3:] not in (["shift+left"], ["alt+up"]) or args[2] not in state.get("opened_questions", {}):
+        err("unexpected_key", "the fixture expected only a question navigation key")
+    state.setdefault("visible_screens", {})[args[2]] = state["opened_questions"][args[2]]
+    out({"type": "agent_keys_sent"})
 if verb == ["agent", "prompt"]:
     if state.get("prompt", "ok") != "ok":
         err(state["prompt"], "the connection dropped")
@@ -3588,6 +3593,30 @@ def check_herdr():
             assert "herdr:" not in (base / "state/rook/work.json").read_text("utf-8") if (
                 base / "state/rook/work.json").exists() else True  # The work list names T3 threads only.
             assert len([line for line in calls.read_text().splitlines() if "prompt" in line]) == 5  # The watcher sent none.
+            watcher.add("herdr:qa", here, "qa", since=11)
+            collapsed = "Queued follow-up inputs\n? 1 question\nshift+← to answer"
+            expanded = ("Queued follow-up inputs\n1 of 1\nWhich game mode?\n› 1. Raid\n  2. Solo\n"
+                        "enter submit · ctrl+] skip · shift+→ main prompt")
+            fake(visible_screens={"qa": collapsed}, opened_questions={"qa": expanded})
+            text, delivered, source = poll(qa=agent("qa", "working", 11, kind="codex"))
+            assert "Which game mode?" in text and "2. Solo" in text and source["codex_question"], text
+            delivered()
+            assert poll(qa=agent("qa", "blocked", 12, kind="codex")) is None
+            assert asyncio.run(watcher.still_blocked(source))
+            fake(visible_screens={"qa": "Working on the reply"})
+            assert not asyncio.run(watcher.still_blocked(source))
+            assert poll(qa=agent("qa", "working", 12, kind="codex")) is None
+            fake(visible_screens={"qa": collapsed + "\nWould you like to run a command?\nEnter to approve"})
+            text, delivered, source = poll(qa=agent("qa", "blocked", 13, kind="codex"))
+            assert "run a command" in text and not source.get("codex_question"), text
+            delivered()
+            used = [line for line in map(json.loads, calls.read_text().splitlines())
+                    if line[:2] in (["agent", "send-keys"], ["agent", "focus"])]
+            assert used == [["agent", "send-keys", "w1:p1", "shift+left"]], used
+            assert herdr.codex_question(collapsed.replace("shift+←", "alt+↑")) == ("alt+up", None)
+            assert herdr.codex_question(collapsed.replace("shift+←", "enter")) == (None, None)
+            assert herdr.codex_question("Question 1/1 (1 unanswered)\nWhich game mode?\nEnter to submit answer") == (
+                None, "Question 1/1 (1 unanswered)\nWhich game mode?")
             # A prompt that went out but whose outcome could not be written stays "sending", and is never resent.
             fake(machines={"local": {"fake9": agent("fake9", "idle", 3)}})
             real_write, writes = herdr.write_records, []
