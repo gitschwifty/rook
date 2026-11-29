@@ -55,6 +55,13 @@ Protocol, stdin (one JSON object per line):
     turn shows nothing while Rook is dark.
     {"stage": true} draws diagrams and the answer panel in the stage host (stage/host.py) instead of the swarm and the
     panel window, with the same messages and answers; when the host cannot start or dies, the overlay draws as before.
+    {"companion_screen": "DP-2"} is Companion Screen mode: Rook lives on a centred stage (COMPANION_STAGE) on that
+    monitor, named by its connector or by text in its description, whatever has focus. {"companion_screen": null} is
+    overlay mode, which follows the focused monitor. On the stage the presence draws at COMPANION_SCALE times its size,
+    and glides to the left while a turn has something to show, which shows in a panel at the right (see
+    CompanionStage): captions, a running tool, a diagram, the card and a send fan. Media ("show") opens on the focused
+    monitor instead, in the viewer's own surface there, as overlay mode shows it. There "activity_detail", sent after
+    "activity", is what the tool works on (a file's name, a command's start or a thread's title), under its label.
     {"render": {"id": "7", "diagram": {"graph": "a > b", "title": ""}}} has the swarm form a constellation (see
     desktop/constellation.py); {"render": {"id": "8", "step": 2}} lights its second node (0 for none, a list for
     several), and {"render": {"id": "9", "clear": true}} ends it. A diagram sent with "stage": true is answered but not
@@ -153,6 +160,7 @@ import cairo
 import devs_pack  # Data-driven Devs theme pack manifest and 3D form registry.
 import pack_player  # Switchable theme pack loader and flipbook atlas player (FORMAT.md).
 import constellation  # A diagram the model writes as one line, drawn by the presence's own grains.
+import desk  # The companion_screen monitor match, shared with relay.py.
 import filament  # How a constellation looks: filament lines its grains build, light and carry home.
 import render as scenes  # The dust scene format; the overlay reads its label type and timings.
 import stage_link  # The stage host's link, for diagrams and the panel when the stage setting is on.
@@ -191,6 +199,45 @@ GRAIN_INSET = 20
 # The resting loop sits near the top of the monitor. The owner chose this height.
 REST_SHARE = 0.05
 REST_PAD = 48
+# The companion_screen stage, in logical px: the owner's bar display at scale 1, 1540 by 720 (the owner's call, 2026-11-27).
+# Rook lives on it centred on the monitor companion_screen names, so a layout made for it looks the same on any monitor; a
+# larger monitor floats it in its middle, and a smaller one shrinks it to fit. The rest of the companion stage is CompanionStage's.
+COMPANION_STAGE = (1540, 720)
+# On the stage the presence draws COMPANION_SCALE times its size: its forms, grains, glow and label (the owner asked for "two
+# times the size", 2026-11-27). The springs keep their own units, so every form keeps its motion; the picture grows.
+COMPANION_SCALE = 2.0
+# Once a turn has something to show, the presence glides from the stage's middle to COMPANION_LEFT of its width in COMPANION_GLIDE
+# s, and the stage from COMPANION_PANEL of its width, COMPANION_MARGIN px inside its edges, is the content panel (the owner's
+# layout, 2026-11-27: Rook moves to the left and shows the content on the right).
+COMPANION_LEFT, COMPANION_PANEL, COMPANION_MARGIN, COMPANION_GLIDE = 0.2, 0.3, 36, 0.7
+# The pair (the owner's layout, 2026-11-28): while Rook works on a tool or talks, the presence and one block to its
+# right (the tool's title, or the captions) are centred together on the stage. Its parts in stage px: the presence's
+# slot, the gap, and the block. Every pair has this one size, so the presence never moves between a tool's title and
+# the captions, or from one tool to the next. The block fits the widest tool title and the caption column.
+COMPANION_PAIR = (240, 32, 640)
+# Out of the pair into plain thinking, the presence waits COMPANION_HOLD s before it goes back to the middle, so a run
+# of tools with short thinking gaps never moves it (the owner: "it's just too much slide-y").
+COMPANION_HOLD = 2.0
+
+
+def _companion_column(size=None):
+    """The companion stage's caption column, in caption units: from the pair's block to the stage's right margin at
+    COMPANION_CAPTION, so captions use the room the stage has before they wrap (the owner saw them cut off with room
+    to spare). The pair keeps its own size and place; only the words run on to the right."""
+    w = (size or COMPANION_STAGE)[0]
+    slot, gap, width = COMPANION_PAIR
+    block = (w - slot - gap - width) / 2 + slot + gap
+    return math.floor((w - COMPANION_MARGIN - block) / COMPANION_CAPTION)
+# The grains feel COMPANION_TRAIL of the glide's acceleration, so the presence travels as one body and trails a little.
+COMPANION_TRAIL = 0.3
+# In the panel the captions are COMPANION_CAPTION times their size, in a left-aligned column; a running tool's label is
+# COMPANION_TITLE times a label's size, over a gold hairline that draws on in COMPANION_LINE s.
+COMPANION_CAPTION, COMPANION_TITLE, COMPANION_LINE = 1.7, 2.8, 0.65
+# The presence's box on the stage, in scene units about its centre (x, y, width, height): every form and its label.
+COMPANION_BOX = (-150, -150, 300, 280)
+# A diagram or the viewer on the stage: its grains come out of the presence and fly back into it when it ends, fading
+# out over COMPANION_HOME s.
+COMPANION_HOME = 0.9
 FALLBACK_TOP, FALLBACK_LIFT = 72, 124
 # While this window is focused, Rook steps aside for WoW's own overlay.
 GAME_TITLE = "World of Warcraft"
@@ -508,6 +555,12 @@ except (OSError, ValueError, KeyError, TypeError):
 
 
 CAPTION_SPACING = 0.0  # Letter spacing of the captions, in pixels; only a pack's lettering sets it.
+CAPTION_LEFT = False  # The companion stage sets its captions as a left-aligned column (see CompanionStage).
+CAPTION_COLUMN = None  # The companion stage's caption column width, in place of CAPTION_W; None keeps CAPTION_W.
+
+
+def _caption_w():
+    return CAPTION_W if CAPTION_COLUMN is None else CAPTION_COLUMN
 _FONT_ENTRY = None  # The voice font in force, or None for fonts.json's first entry, the default.
 
 # A pack's own lettering: the manifest's "text" block (themes/forge/FORMAT.md), resolved by _pack_lettering. LETTERING
@@ -739,7 +792,7 @@ def _hypr(*args):
         return None
 
 
-def _placement(display, game=False):
+def _placement(display, game=False, pin=None):
     """Monitor, left and top margins, lift (how far below the window top the working canvas starts),
     the logical height of the focused monitor, rest pad (how far below the window top the resting loop's
     centre sits), the game window's top-left corner and scale on its monitor (or None), and the bounds the
@@ -747,11 +800,14 @@ def _placement(display, game=False):
     left free by bars, or the game window within it.
     One window covers rest and work without resizing. It starts at the top edge, so grains that
     overshoot the loop on their way home are not cut off; the loop and the working forms keep their places.
-    With game (WoW mode, the game focused) everything is placed inside the game window on its monitor, as
-    WoWFriend placed it; otherwise as if a full-screen window filled the focused monitor."""
+    With pin (the companion_screen setting) and a connected monitor it names, everything is placed on COMPANION_STAGE, centred on
+    that monitor, whatever has focus, the game too. Otherwise, with game (WoW mode, the game focused) everything is
+    placed inside the game window on its monitor, as WoWFriend placed it; else as if a full-screen window filled the
+    focused monitor."""
     monitors = _hypr("monitors") or []
-    wow = next((c for c in _hypr("clients") or [] if c.get("title") == GAME_TITLE), None) if game else None
-    mon = None
+    mon = desk.companion_screen_monitor(monitors, pin)
+    staged = mon is not None
+    wow = next((c for c in _hypr("clients") or [] if c.get("title") == GAME_TITLE), None) if game and not staged else None
     if wow:
         mon = next((m for m in monitors if m.get("id") == wow.get("monitor")), None)
     if mon is None:
@@ -764,19 +820,30 @@ def _placement(display, game=False):
         if items.get_item(i).get_connector() == mon["name"]:
             gdk_mon = items.get_item(i)
     scale = mon.get("scale") or 1
-    at = wow["at"] if wow else (mon["x"], mon["y"])
-    size = wow["size"] if wow else (mon["width"], mon["height"])
-    game_left, window_top = (at[0] - mon["x"]) / scale, (at[1] - mon["y"]) / scale
-    left = max(0, int(game_left + size[0] / scale / 2 - WIDTH / 2))
-    height = size[1] / scale
-    top = max(0, int(window_top + height * REST_SHARE - REST_PAD))
-    lift = max(0, int(window_top + height * TOP_SHARE) - GRAIN_INSET - top)
+    mon_w, mon_h = mon["width"] / scale, mon["height"] / scale
+    if wow:  # The game window, in logical px from the monitor's corner.
+        game_left, window_top = (wow["at"][0] - mon["x"]) / scale, (wow["at"][1] - mon["y"]) / scale
+        area_w, height = wow["size"][0] / scale, wow["size"][1] / scale
+    elif staged:  # The stage, centred, and as large as the monitor allows.
+        area_w, height = min(COMPANION_STAGE[0], mon_w), min(COMPANION_STAGE[1], mon_h)
+        game_left, window_top = (mon_w - area_w) / 2, (mon_h - height) / 2
+    else:
+        game_left = window_top = 0.0
+        area_w, height = mon_w, mon_h
     # Layer-shell margins count from the area left free by exclusive bars; hyprctl reports them as reserved
     # [left, top, right, bottom].
     rl, rt, rr, rb = (mon.get("reserved") or [0, 0, 0, 0])[:4]
-    free_w, free_h = mon["width"] / scale - rl - rr, mon["height"] / scale - rt - rb
+    free_w, free_h = mon_w - rl - rr, mon_h - rt - rb
     bx, by = max(0.0, game_left - rl), max(0.0, window_top - rt)
-    bounds = (bx, by, min(free_w, game_left - rl + size[0] / scale) - bx, min(free_h, window_top - rt + height) - by)
+    bounds = (bx, by, min(free_w, game_left - rl + area_w) - bx, min(free_h, window_top - rt + height) - by)
+    if staged:
+        # The window covers the stage from its corner, and CompanionStage places the presence and the panel inside it. The
+        # loop rests where Rook works, on the stage's horizon, so every form morphs in place with no rise or fall.
+        horizon = round(CompanionStage(bounds[2:]).horizon())
+        return gdk_mon, round(bx), round(by), horizon - ORB // 2, height, horizon, None, bounds
+    left = max(0, int(game_left + area_w / 2 - WIDTH / 2))
+    top = max(0, int(window_top + height * REST_SHARE - REST_PAD))
+    lift = max(0, int(window_top + height * TOP_SHARE) - GRAIN_INSET - top)
     return (gdk_mon, left, 0, lift + top, height, REST_PAD + top, (game_left, window_top, scale) if wow else None,
             bounds)
 
@@ -1670,37 +1737,46 @@ class Sentence:
         self.sprites = None
         self.scale = None
         self.lines = None  # (first reveal time, top, bottom) per line
+        self.spans = None  # (left, right) per line across the column, as aligned
+        self.left = None  # Whether it was laid out at its column's left (see build).
 
-    def build(self, cr, scale):
-        """Lay out the sentence once, then cache one pre-shadowed sprite per word."""
+    def build(self, cr, scale, left=None):
+        """Lay out the sentence once, then cache one pre-shadowed sprite per word. left aligns it to the left of its
+        column, else it is centred; None follows CAPTION_LEFT."""
+        left = CAPTION_LEFT if left is None else left
+        column = _caption_w()
         layout = PangoCairo.create_layout(cr)
         layout.set_font_description(CAPTION_FONT)
-        layout.set_width(CAPTION_W * Pango.SCALE)
+        layout.set_width(column * Pango.SCALE)
         layout.set_wrap(Pango.WrapMode.WORD)
-        layout.set_alignment(Pango.Alignment.CENTER)
+        layout.set_alignment(Pango.Alignment.LEFT if left else Pango.Alignment.CENTER)
         layout.set_line_spacing(CAPTION_LINE_SPACING)
         if CAPTION_SPACING:
             attrs = Pango.AttrList()
             attrs.insert(Pango.attr_letter_spacing_new(int(CAPTION_SPACING * Pango.SCALE)))
             layout.set_attributes(attrs)
         self.text = _safe_utf8(self.text)
-        layout.set_text(self.text, -1)
-        if layout.get_line_count() == 2:
+        _caption_set_text(layout, self.text)
+        if layout.get_line_count() == 2 and CAPTION_COLUMN is None:  # The companion stage fills each line instead.
             # The narrowest width that still keeps two lines evens them out, so no word sits alone on the second.
-            lo, hi = CAPTION_W // 2, CAPTION_W
+            lo, hi = column // 2, column
             while lo < hi:
                 layout.set_width((lo + hi) // 2 * Pango.SCALE)
                 lo, hi = (lo, (lo + hi) // 2) if layout.get_line_count() == 2 else ((lo + hi) // 2 + 1, hi)
             layout.set_width(hi * Pango.SCALE)
-        shift = (CAPTION_W - layout.get_width() / Pango.SCALE) / 2  # Keeps the narrowed lines centred.
+        # Keeps the narrowed lines centred; the companion stage's column keeps them at its left edge.
+        shift = 0.0 if left else (column - layout.get_width() / Pango.SCALE) / 2
         ink, _ = layout.get_pixel_extents()
         self.center, self.width = shift + ink.x + ink.width / 2, ink.width
-        lines = []
+        lines, self.spans = [], []
         it = layout.get_iter()
         while True:
-            line_ink, _ = it.get_line_extents()
+            line_ink, line_logical = it.get_line_extents()
             lines.append((it.get_line_readonly().start_index, it.get_baseline() / Pango.SCALE,
                           line_ink.y / Pango.SCALE, (line_ink.y + line_ink.height) / Pango.SCALE))
+            # Where the whole line lies across its column, as Pango aligned it: its words come in at those places.
+            self.spans.append((shift + line_logical.x / Pango.SCALE,
+                               shift + (line_logical.x + line_logical.width) / Pango.SCALE))
             if not it.next_line():
                 break
         self.sprites, firsts = [], {}
@@ -1720,7 +1796,7 @@ class Sentence:
                                                             halo_color=PALETTE["text_halo"])
             self.sprites.append((sprite, shift + pos.x / Pango.SCALE - pad, lines[k][1] - sprite_baseline, at))
         self.lines = [(firsts.get(k, math.inf), top, bottom) for k, (_, _, top, bottom) in enumerate(lines)]
-        self.scale = scale
+        self.scale, self.left = scale, left
 
     def box(self, clock):
         """The text block so far: full width, growing down smoothly as each new line begins."""
@@ -2250,6 +2326,67 @@ class _CardFace:
                  None if t is None else t - CARD_TIMES["btn"] - (0.06 if primary else 0.0), "centre", a)
 
 
+CAPTION_GLUE = "\u2063"  # Marks a word that continues the word before it with no space (see _split_long).
+
+
+def _caption_text(words):
+    """Words as one caption page's text: a space between two words, and between two pieces of one long word a zero
+    width space, where a line may break but nothing shows."""
+    return "".join(("" if not k else "\u200b" if word.startswith(CAPTION_GLUE) else " ") + word.lstrip(CAPTION_GLUE)
+                   for k, word in enumerate(words))
+
+
+def _caption_set_text(layout, text):
+    """Set a caption's text on layout. In the companion stage's column a line breaks only between words (at a space,
+    or the zero width space between a long word's pieces), never inside one at a hyphen or a slash: each word is drawn
+    as one sprite where it starts, so a word split across two lines would run past the column and be cut off."""
+    layout.set_text(text, -1)
+    if CAPTION_COLUMN is None:
+        return
+    attrs = Pango.AttrList()
+    if CAPTION_SPACING:
+        attrs.insert(Pango.attr_letter_spacing_new(int(CAPTION_SPACING * Pango.SCALE)))
+    for match in re.finditer("[^ \u200b]+", text):  # Each word, in Pango's byte indices.
+        keep = Pango.attr_allow_breaks_new(False)
+        keep.start_index = len(text[:match.start()].encode())
+        keep.end_index = keep.start_index + len(match.group().encode())
+        attrs.insert(keep)
+    layout.set_attributes(attrs)
+
+
+def _split_long(words):
+    """In the companion stage's column (CAPTION_COLUMN), each word wider than a line split into pieces that each fit
+    one, the pieces after the first marked with CAPTION_GLUE. A long link or path then wraps inside the column instead
+    of running past it. Without a column of its own nothing changes."""
+    if CAPTION_COLUMN is None:
+        return words
+    layout = Pango.Layout.new(PangoCairo.FontMap.get_default().create_context())
+    layout.set_font_description(CAPTION_FONT)
+    if CAPTION_SPACING:
+        attrs = Pango.AttrList()
+        attrs.insert(Pango.attr_letter_spacing_new(int(CAPTION_SPACING * Pango.SCALE)))
+        layout.set_attributes(attrs)
+    room = (_caption_w() - 16) * Pango.SCALE
+
+    def width(text):
+        layout.set_text(_safe_utf8(text), -1)
+        return layout.get_size()[0]
+    out = []
+    for word in words:
+        if width(word) <= room:
+            out.append(word)
+            continue
+        first = True
+        while word:
+            lo, hi = 1, len(word)
+            while lo < hi:  # The longest start of the word that fits a line, at least one character.
+                mid = (lo + hi + 1) // 2
+                lo, hi = (mid, hi) if width(word[:mid]) <= room else (lo, mid - 1)
+            out.append(("" if first else CAPTION_GLUE) + word[:lo])
+            word, first = word[lo:], False
+    return out
+
+
 def _caption_pages(words):
     """Split one sentence's words into pages of at most two caption lines, so a long sentence never runs out of the
     caption area. A page ends at the last clause break (a comma, semicolon, colon, or dash) in the second half of
@@ -2258,7 +2395,7 @@ def _caption_pages(words):
     alone. The lines are measured a little narrower than they are drawn, so a page fits at every scale."""
     layout = Pango.Layout.new(PangoCairo.FontMap.get_default().create_context())
     layout.set_font_description(CAPTION_FONT)
-    layout.set_width((CAPTION_W - 16) * Pango.SCALE)
+    layout.set_width((_caption_w() - 16) * Pango.SCALE)
     layout.set_wrap(Pango.WrapMode.WORD)
     if CAPTION_SPACING:
         attrs = Pango.AttrList()
@@ -2266,7 +2403,7 @@ def _caption_pages(words):
         layout.set_attributes(attrs)
 
     def fits(part):
-        layout.set_text(_safe_utf8(" ".join(part)), -1)
+        _caption_set_text(layout, _safe_utf8(_caption_text(part)))
         return layout.get_line_count() <= 2
 
     def clause(word):
@@ -2280,6 +2417,13 @@ def _caption_pages(words):
         n = 1
         while n + 1 < len(words) and fits(words[:n + 1]):
             n += 1
+        if CAPTION_COLUMN is not None:
+            # The companion stage fills each page's two lines before it turns the page (the owner saw lines break
+            # with room to spare); only a last word left alone moves over, so no page holds a single word.
+            cut = n - 1 if n > 1 and len(words) - n == 1 and fits(words[n - 1:]) else n
+            pages.append(words[:cut])
+            words = words[cut:]
+            continue
         cut = next((k for k in range(n, n // 2, -1) if clause(words[k - 1])), n)
         if fits(words[cut:]) and 2 * len(" ".join(words[cut:])) < len(" ".join(words[:cut])):
             early = next((k for k in range(cut - 1, 0, -1) if clause(words[k - 1]) and fits(words[k:])), None)
@@ -2319,16 +2463,17 @@ class Caption:
         total = sum(_word_weight(w) for p in parts for w in p.split())
         self.sentences, at, index = [], 0, 0
         for part in parts:
-            words = part.split(" ")
+            words = _split_long(part.split(" "))
             cut = start - index if start is not None and index < start < index + len(words) else len(words)
             index += len(words)
             for page in [p for half in (words[:cut], words[cut:]) if half for p in _caption_pages(half)]:
                 words, start = [], 0
                 for word in page:
+                    word = word.lstrip(CAPTION_GLUE)  # A piece of a long word: a zero width space before it.
                     words.append((start, start + len(word), seconds * at / total))
                     at += _word_weight(word)
                     start += len(word) + 1
-                self.sentences.append(Sentence(" ".join(page), words))
+                self.sentences.append(Sentence(_caption_text(page), words))
         for old, new in zip(self.sentences, self.sentences[1:]):
             # The old page fades once its last word is nearly in. A page break mid-sentence leaves little time, so there
             # the old page fades faster and the new one waits up to BLINK.
@@ -2594,14 +2739,14 @@ def _terminal_paragraphs(blocks, ch, rule_chars):
     return out
 
 
-def _panel_rect(bounds, centre_x, anchor_y, moved=None, natural_h=None):
+def _panel_rect(bounds, centre_x, anchor_y, moved=None, natural_h=None, share=TERM_SHARE):
     """Where the last-answer panel goes, in layer-shell margin coordinates: (x, y, width, height, height cap).
     bounds is the free area of the monitor, or the game window in WoW mode. By default the panel sits centred under
     the swarm with its top where the captions start; moved is where the owner dragged it. It stays fully inside
     bounds, so a tall panel moves up as far as it must."""
     bx, by, bw, bh = bounds
     w = int(min(TERM_W, bw - 2 * TERM_MARGIN))
-    cap = int(min(TERM_SHARE * bh, bh - 2 * TERM_MARGIN))
+    cap = int(min(share * bh, bh - 2 * TERM_MARGIN))
     h = cap if natural_h is None else int(min(natural_h, cap))
     x, y = moved if moved else (centre_x - w / 2, anchor_y)
     x = min(max(x, bx + TERM_MARGIN), bx + bw - TERM_MARGIN - w)
@@ -3618,6 +3763,8 @@ def _check_viewer():
         ov.media_title, ov.media_paused, ov._media_ended_at, ov.opacity = "", False, None, 1.0
         ov.flight = ov.return_at = None
         ov.wow = ov.in_game = ov._viewer_hover = ov._scrubbing = False
+        ov.companion_stage = ov.view_scene = ov.view_place = None  # Overlay mode first.
+        ov._edges = None
         visible = [False]
         ov.viewer = types.SimpleNamespace(set_visible=lambda v: visible.__setitem__(0, v), get_visible=lambda: visible[0],
                                           set_opacity=lambda _v: None, get_surface=lambda: None)
@@ -3694,10 +3841,49 @@ def _check_viewer():
             ov.wow = ov.in_game = True
             ov._viewer_hovered(True)
             assert modes[-1] == LayerShell.KeyboardMode.NONE, "the viewer took the keyboard in the game"
+            assert ov.view_scene is None and ov.view_place is None  # Overlay mode: the viewer is Rook's own.
+            ov.wow = ov.in_game = ov._viewer_hover = False
+            ov.scene.step(time.monotonic() + 10)  # The X's close ends; the surface goes.
+            ov._step_viewer(time.monotonic())
+            assert not visible[0] and ov.scene.view is None
+
+            # Companion Screen mode: media opens on the focused monitor, in a viewer surface with a scene of its own,
+            # placed there as overlay mode places it; Rook's presence stays on the companion screen. Space, Escape and
+            # the X work on that surface, and closing it destroys the surface and its scene.
+            focused, monitors = types.SimpleNamespace(name="DP-1"), []
+            LayerShell.set_monitor = lambda _win, monitor: monitors.append(monitor)
+            ov.companion_stage = CompanionStage()
+            ov._focused_place = lambda: (focused, (1280.0, 228.0), (0.0, 0.0, 2560.0, 1440.0), 1.0)
+            show(clip)
+            assert monitors[-1] is focused and visible[0] and ov.view_place[0] is focused
+            assert ov.view_scene is not None and ov.view_scene.view is not None and ov.scene.view is None
+            assert ov._vs() is ov.view_scene and ov._view_centre() == (1280.0, 228.0)
+            box = ov.view_scene.view.box(later)
+            assert 0 <= 1280 + box[0] and 1280 + box[0] + box[2] <= 2560, box  # In that monitor's bounds.
+            assert ov._viewer_key(None, Gdk.KEY_space, 0, 0) and ov.media_paused
+            ov._viewer_hovered(True)
+            real_now, time.monotonic = time.monotonic, lambda: later
+            try:
+                ov._viewer_clicked(None, 1, *middle(ov._view_controls(later)["close"]))
+            finally:
+                time.monotonic = real_now
+            assert ov.view_scene.view.closing is not None, "the X did not close the companion viewer"
+            ov._viewer_hover = False
+            ov.view_scene.step(time.monotonic() + 10)
+            ov._step_viewer(time.monotonic())
+            assert not visible[0] and ov.view_scene is None and ov.view_place is None and ov.media is None
+            show(a)
+            assert ov.view_scene is not None and ov._viewer_key(None, Gdk.KEY_Escape, 0, 0)
+            assert ov.view_scene.view.closing is not None, "Escape did not close the companion viewer"
+            ov.view_scene.step(time.monotonic() + 10)
+            ov._step_viewer(time.monotonic())
+            assert not visible[0] and ov.view_scene is None
+            ov.companion_stage = None
         finally:
             LayerShell.set_keyboard_mode, LayerShell.set_monitor = saved
             ov._drop_media()
     print("viewer: every WebP frame at its own time, pause and seek, decode ahead, replace, close during a load, "
+          "Companion Screen mode's own surface on the focused monitor (opens, keys, the X, destroyed on close), "
           "hover controls with a grace, the X, click to pause: ok")
 
 # The render tool's scenes (see render.py). A diagram grows the swarm past GRAINS for as long as it shows.
@@ -4977,6 +5163,13 @@ class Scene:
         self.dispatch_hold = DISPATCH_HOLD
         self.monitor_width = 2000.0
         self.fanned_at = None  # The activity_at of the activity whose send fan has shown; after it, no send form.
+        # The companion stage (see CompanionStage): an acceleration every grain feels while the stage carries the presence, so it
+        # travels as a body that trails a little; and the room a diagram lays out in there, or None for WIDTH_MAX.
+        self.push = (0.0, 0.0)
+        self.diagram_room = None
+        self.companion_hud = False  # On the companion stage the panel shows a running tool's label, so the presence shows none.
+        self.companion_home = None  # The panel scene's presence: its centre from the scene's own centre, and its size.
+        self.activity_detail = ""  # What the running tool works on, a file name or a command, from rook.py.
 
     def dispatch_active(self, now=None):
         """True while a multi-thread dispatch fan is animating in the active thinking turn, or tearing down after it;
@@ -5287,7 +5480,7 @@ class Scene:
 
         title, nodes, con, repairs = constellation.make(f"{title} | {graph}" if title else graph, measure,
                                                         measure_title=lambda text: measure(text, TITLE_GROW),
-                                                        shapes=shapes)
+                                                        shapes=shapes, room=self.diagram_room)
         if repairs:
             print(f"diagram repairs: {'; '.join(repairs)} in {graph[:200]!r}", file=sys.stderr, flush=True)
         if con is None:
@@ -5539,7 +5732,7 @@ class Scene:
             if state not in READING_STATES:
                 self.reading = None
             if state != "thinking":
-                self.activity = ""
+                self.activity = self.activity_detail = ""
             if state == "listening":
                 self.level = 0.0
                 self.heard[:] = [0.0] * len(self.heard)
@@ -5582,7 +5775,9 @@ class Scene:
                     ds = DispatchState(items, now, hold=self.dispatch_hold, rest_anchor=bool(self.home), lead=lead)
                     self.dispatch = ds if ds.rows else None
         if isinstance(msg.get("activity"), str) and msg["activity"] != self.activity:
-            self.activity, self.activity_at = msg["activity"], now
+            self.activity, self.activity_at, self.activity_detail = msg["activity"], now, ""
+        if isinstance(msg.get("activity_detail"), str) and self.activity:
+            self.activity_detail = " ".join(msg["activity_detail"].split())
         waiting = msg.get("waiting")
         if isinstance(waiting, str):
             self.waiting = waiting.strip()
@@ -5690,7 +5885,11 @@ class Scene:
             return self.reading_label
         if self.state == "thinking" and self.activity and not (
                 ACTIVITY_FORMS.get(self.activity) in devs_pack.SEND_FORMS and self.fanned_at == self.activity_at):
+            if self.companion_hud:
+                return ""  # The companion stage's panel shows it large (see CompanionStage.title_text).
             return ACTIVITY_LABELS.get(self.shown_activity(now), "THINKING")  # After its fan, a send thinks on.
+        if self.companion_hud and self.state == "thinking":
+            return ""  # The companion stage's pair holds the last tool's title through a thinking gap.
         return LABELS.get(self.state, "")
 
     def shown_activity(self, now):
@@ -5929,10 +6128,15 @@ class Scene:
         """Where each grain belongs in a form right now: x and y lists, and a brightness factor list, fitted to the
         size system (see FORM_FIT)."""
         tx, ty, tb = self._form_targets(name, now)
-        if name not in FORM_FIT:
-            return tx, ty, tb
-        k, dx, dy = FORM_FIT[name]
-        return [x * k + dx for x in tx], [y * k + dy for y in ty], tb
+        if name in FORM_FIT:
+            k, dx, dy = FORM_FIT[name]
+            tx, ty = [x * k + dx for x in tx], [y * k + dy for y in ty]
+        if self.companion_home is not None and name != "render":
+            # The companion stage's panel scene: every form but its diagram is the presence's own, at its size and place, so
+            # the grains come out of the presence and go back into it (see CompanionStage.open_panel).
+            hx, hy, k = self.companion_home
+            tx, ty = [hx + x * k for x in tx], [hy + y * k for y in ty]
+        return tx, ty, tb
 
     def _rest_look(self, look, points, flow, tb, now):
         """REST_LOOK on the loop's brightness tb: the dim rest with its flecks, and the quiet turn's glare."""
@@ -6509,7 +6713,7 @@ class Scene:
             goals = [v for i in self.idx for v in (tx[i], ty[i], tb[i], tz[i] if i < n_tz else 0.0)]
             self.spring_steps.append((now, dt / steps, steps, pace, self.cohesion,
                                       (30 + 580 * self.loosen) * pace * pace, self.extra, self.spring_kicks,
-                                      goals, held, self.form_at, dscale, self.spring_unloose))
+                                      goals, held, self.form_at, dscale, self.spring_unloose, self.push))
             self.spring_kicks, self.spring_unloose = [], False
             # At rest the grains ride their targets (the loop has no loose grains), and once a scene has settled they
             # keep to them but for a few loose ones: then the vignette follows the targets, and the chip's grains
@@ -6528,6 +6732,7 @@ class Scene:
         sin, cos = math.sin, math.cos
         n_tz = len(tz)
         n_oz = len(old_z) if old_z is not None else 0
+        px, py = self.push
         for i in self.idx:
             since = now - start - delay[i] * dscale
             if old is not None and since < 0:
@@ -6550,8 +6755,8 @@ class Scene:
                     # Pulled along a slight curve, like filings drawn to a magnet.
                     ax -= bend * dy
                     ay += bend * dx
-                ax += jx
-                ay += jy
+                ax += jx + px
+                ay += jy + py
                 vx[i] += ax * dt
                 vy[i] += ay * dt
                 x[i] += vx[i] * dt
@@ -7198,16 +7403,18 @@ class Scene:
             return None
         return (w, id(PALETTE), self.caption_hint_mix, tuple(parts))
 
-    def draw_caption(self, cr, w, now, dim=0.0):
-        """The spoken words. With the pointer over them they brighten a little and READ MORE shows beneath."""
+    def draw_caption(self, cr, w, now, dim=0.0, align=None):
+        """The spoken words. With the pointer over them they brighten a little and READ MORE shows beneath. align
+        (True for the left of the column, False for its centre) overrides CAPTION_LEFT."""
         scale = cr.get_target().get_device_scale()[0]
-        left, top = (w - CAPTION_W) / 2, CAPTION_TOP
+        left, top = (w - _caption_w()) / 2, CAPTION_TOP
+        want = CAPTION_LEFT if align is None else align
         shown = []
         for c in self.captions:
             ca = c.alpha(now) * (1 - dim)
             for s, out in c.visible():
-                if s.scale != scale:
-                    s.build(cr, scale)
+                if s.scale != scale or s.left != want:
+                    s.build(cr, scale, want)
                 shown.append((c, s, out * ca))
         self.caption_box = None
         if not shown:
@@ -7262,6 +7469,495 @@ class Scene:
                 return
             cr.set_source_surface(sprite, bx + bw / 2 - (sw - LABEL_SPACING) / 2, by + bh + 22 - sh / 2)
             cr.paint_with_alpha(0.9 * hint * min(1.0, total))
+
+
+class CompanionStage:
+    """The companion stage (companion_screen): one composition, centred on the stage as a unit (the owner's layout,
+    2026-11-28). Alone: at rest, listening, plain thinking and sending to threads (its fan open to both sides) the
+    presence sits in the stage's middle at COMPANION_SCALE times its size. The pair: while Rook works on a tool or
+    talks, the presence and one block to its right are centred together (COMPANION_PAIR): the tool's title with its
+    hairline and detail, steady through the work and changed in place from tool to tool, or the captions; with both,
+    the narration goes under the pair. Wide: a diagram, the answer panel or a card keeps the presence at COMPANION_LEFT
+    and the content panel at its right. Rook changes between them only on real changes of state: out of the pair into
+    plain thinking it waits COMPANION_HOLD s; listening, a send and the turn's end go to the middle at once. A glide
+    that turns mid-way turns from where it is. A diagram lives in a panel scene of its own, whose grains come out of the
+    presence and go back into it. No GTK: the overlay, the renders and the checks drive it the same way."""
+
+    CAPTION_PAD = 24  # Room at the caption column's left for the light theme's caption plates and the halo.
+    TITLE_GAPS = (20, 18)  # The title's ink to its hairline, and the hairline to the detail.
+    BELOW = 24  # Narration under the pair keeps this far below the presence's slot and the title.
+
+    def title_rect(self, scale=1.0):
+        """Where the pair's title, hairline and detail lie on the stage (x, y, w, h), or None with no title: in the
+        block, centred on the horizon."""
+        if self.title is None:
+            return None
+        text, detail = self.title[:2]
+        if LETTERING:
+            kind = LETTERING["label"]
+            ink = _type_geometry(_cased(text, "label"), _grown(kind["font"], COMPANION_TITLE),
+                                 kind["spacing"] * COMPANION_TITLE)[0]
+        else:
+            ink = _type_geometry(text, _grown(LABEL_FONT, COMPANION_TITLE), LABEL_SPACING * COMPANION_TITLE)[0]
+        h = ink[3] + self.TITLE_GAPS[0] + 1 + (self.TITLE_GAPS[1] + 17 * 1.3 if detail else 0)
+        x, w = self.block()
+        return x, self.horizon() - h / 2, max(ink[2], w), h
+
+    def block(self):
+        """The pair's block: its left edge and width on the stage."""
+        slot, gap, width = COMPANION_PAIR
+        return (self.w - slot - gap - width) / 2 + slot + gap, width
+
+    def pair_side(self):
+        """How far left the presence sits in the pair, as side() counts it (1 is COMPANION_LEFT)."""
+        slot, gap, width = COMPANION_PAIR
+        x = (self.w - slot - gap - width) / 2 + slot / 2
+        return (self.w / 2 - x) / ((0.5 - COMPANION_LEFT) * self.w)
+
+    def __init__(self, size=COMPANION_STAGE):
+        self.w, self.h = size
+        # The glide: the quintic from where the presence was, at its speed and acceleration, to its goal (0 the middle,
+        # 1 the left), its start, its length in s, and the goal.
+        self.glide = ((0.0, 0.0, 0.0, 0.0, 0.0, 0.0), -math.inf, 1.0, 0.0)
+        self.mode = "alone"  # Where the composition is: "alone", "pair" or "wide".
+        self.quiet_since = None  # When Rook settled into plain thinking out of the pair or wide: the hold.
+        self.zoom = COMPANION_SCALE  # The presence's size now: smaller only while a send fan needs the room.
+        self.title = None  # The running tool's label in the panel: [text, detail, since], or None.
+        self.title_alpha = 0.0
+        self.panel_scene = None  # The diagram's own scene (see open_panel), or None.
+        self.panel_end = None  # When the panel scene's content ended and its grains went home.
+        self.last = None  # The last step's time.
+        self.caption_at = None  # Where the caption image's top-left corner went on the stage, for its pointer area.
+
+    # ---- where things are, in stage px ----
+    def _glide_at(self, now, order=0):
+        """The glide at now: how far left (order 0), or its speed (1) or acceleration (2) per second."""
+        c, at, span, goal = self.glide
+        u = (now - at) / span
+        if u >= 1:
+            return goal if order == 0 else 0.0
+        u = max(0.0, u)
+        if order == 0:
+            return c[0] + u * (c[1] + u * (c[2] + u * (c[3] + u * (c[4] + u * c[5]))))
+        if order == 1:
+            return (c[1] + u * (2 * c[2] + u * (3 * c[3] + u * (4 * c[4] + u * 5 * c[5])))) / span
+        return (2 * c[2] + u * (6 * c[3] + u * (12 * c[4] + u * 20 * c[5]))) / span / span
+
+    def side(self, now):
+        """How far the presence is to the left: 0 in the middle, 1 at COMPANION_LEFT."""
+        return self._glide_at(now)
+
+    def _glide_to(self, goal, now):
+        """Glide to goal from where the presence is now, keeping its speed and acceleration, and coming to rest there
+        (a quintic: from rest it is smootherstep, and a glide that turns mid-way turns smoothly)."""
+        p0, v0, a0 = self._glide_at(now), self._glide_at(now, 1), self._glide_at(now, 2)
+        span = COMPANION_GLIDE * max(0.4, abs(goal - p0))
+        c0, c1, c2 = p0, v0 * span, a0 * span * span / 2
+        d, e, f = goal - c0 - c1 - c2, -c1 - 2 * c2, -2 * c2
+        self.glide = ((c0, c1, c2, 10 * d - 4 * e + f / 2, -15 * d + 7 * e - f, 6 * d - 3 * e + f / 2), now, span,
+                      goal)
+
+    def centre(self, now):
+        """The presence's centre on the stage. Its label hangs under the form, so the form sits a little above the
+        middle and the two together are centred; content in the panel lines up on the same horizon."""
+        p = self.side(now)
+        return self.w / 2 + (COMPANION_LEFT - 0.5) * self.w * p, self.horizon()
+
+    def horizon(self):
+        return self.h / 2 - 8 * COMPANION_SCALE
+
+    def panel(self):
+        """The content panel (x, y, w, h) on the stage."""
+        x = round(COMPANION_PANEL * self.w)
+        return x, COMPANION_MARGIN, self.w - COMPANION_MARGIN - x, self.h - 2 * COMPANION_MARGIN
+
+    def caption_top(self, below):
+        """The top of the caption column's image: on the horizon, or with below at the panel's foot, under a diagram."""
+        key = (CAPTION_FONT.to_string(), CAPTION_LINE_SPACING)
+        if self.__dict__.get("_two", (None,))[0] != key:  # Measured once per caption font.
+            layout = Pango.Layout.new(PangoCairo.FontMap.get_default().create_context())
+            layout.set_font_description(CAPTION_FONT)
+            layout.set_line_spacing(CAPTION_LINE_SPACING)
+            layout.set_text("Ag\nAg", -1)  # A page is at most two lines (see _caption_pages).
+            self._two = (key, layout.get_pixel_extents()[1].height)
+        two = self._two[1]
+        if below:  # A page's two lines end at the panel's foot.
+            return self.h - COMPANION_MARGIN - (CAPTION_TOP + two) * COMPANION_CAPTION
+        return self.horizon() - (CAPTION_TOP + two / 2) * COMPANION_CAPTION  # Two lines centred on the horizon.
+
+    def room(self):
+        """A diagram's room in the panel (x, y, w, h): all of it above the captions' line."""
+        x, y, w, _ = self.panel()
+        bottom = self.caption_top(True) + CAPTION_TOP * COMPANION_CAPTION - 14
+        return x, y, w, bottom - y
+
+    def box(self, now, scale, wide=False):
+        """The presence's picture on the stage: its rect (x, y, w, h) in stage px on whole device pixels, and the
+        presence's centre inside it in scene units. The picture is COMPANION_BOX at the presence's size (zoom), or with
+        wide (a send fan, whose strands and names reach to both sides) the whole stage."""
+        k = self.zoom
+        cx, cy = self.centre(now)
+        bx, by, bw, bh = COMPANION_BOX
+        if wide:
+            bx, by, bw, bh = -cx / k, -cy / k, self.w / k, self.h / k
+        x, y = round((cx + bx * k) * scale) / scale, round((cy + by * k) * scale) / scale
+        return (x, y, bw * k, bh * k), ((cx - x) / k, (cy - y) / k)
+
+    # ---- the turn ----
+    def wanted(self, scene, now, extra=False):
+        """Where the composition belongs now, and whether it goes there at once: alone for a send (at once); wide for
+        a diagram or what only the overlay knows, extra (the answer panel or a card); the pair for a tool or talking;
+        else alone, at once for listening and the turn's end, after the hold for plain thinking."""
+        if scene.dispatch_active(now) or (scene.state == "thinking" and scene.activity
+                                          and ACTIVITY_FORMS.get(scene.activity) in devs_pack.SEND_FORMS):
+            return "alone", True
+        if extra or (self.panel_scene is not None and self.panel_end is None):
+            return "wide", True
+        if (scene.state == "thinking" and scene.activity and not scene.quiet) or scene.state == "speaking" or any(
+                c.visible() for c in scene.captions):
+            return "pair", True
+        return "alone", scene.state == "listening" or scene.home
+
+    def step(self, scene, now, extra=False):
+        """Before scene.step: where the presence goes, the push its grains feel on the way, its size, the pair's
+        title, and the panel scene's state, home and end."""
+        dt, self.last = (0.0 if self.last is None else max(0.0, now - self.last)), now
+        sending = scene.dispatch_active(now)
+        mode, at_once = self.wanted(scene, now, extra)
+        if mode == "alone" and not at_once and self.mode != "alone":
+            # Plain thinking out of the pair or wide: hold COMPANION_HOLD s, as the next tool or sentence may come.
+            self.quiet_since = self.quiet_since if self.quiet_since is not None else now
+            if now - self.quiet_since < COMPANION_HOLD:
+                mode = self.mode
+        else:
+            self.quiet_since = None
+        self.mode = mode
+        goal = {"alone": 0.0, "pair": self.pair_side(), "wide": 1.0}[mode]
+        if goal != self.glide[3]:
+            self._glide_to(goal, now)
+        a = self._glide_at(now, 2)
+        # The presence's acceleration across the stage, in scene units: the grains feel it and trail a little.
+        scene.push = (-COMPANION_TRAIL * a * (COMPANION_LEFT - 0.5) * self.w / self.zoom, 0.0) if a else (0.0, 0.0)
+        goal_zoom = self.fan_zoom(scene) if sending else COMPANION_SCALE
+        self.zoom = goal_zoom if abs(goal_zoom - self.zoom) < 1e-3 else self.zoom + (goal_zoom - self.zoom) * _glide(
+            dt, 0.2)
+        self.fan(scene, now)
+        # The pair's title: the running tool's, kept through the hold's thinking gaps, shown once the presence has
+        # nearly reached the pair. Elsewhere the tool's label shows under the presence, as in overlay mode.
+        title = self.title_text(scene, now)
+        if title is None and self.title and (self.quiet_since is not None or scene.state == "thinking"):
+            title = tuple(self.title[:2])  # Between tools the last one's title stays; talking takes the block.
+        if mode != "pair" or abs(self.side(now) - self.pair_side()) > 0.08:
+            title = None
+        scene.companion_hud = title is not None
+        if self.title is None or title is None or title[:2] != tuple(self.title[:2]):
+            self.title_alpha = max(0.0, self.title_alpha - dt / 0.18) if self.title else 0.0
+            if self.title_alpha <= 0.0:
+                self.title = None if title is None else [*title, now]
+        else:
+            self.title_alpha = min(1.0, self.title_alpha + dt / 0.3)
+        ps = self.panel_scene
+        if ps is not None:
+            if ps.state != scene.state:
+                ps.handle({"state": scene.state}, now)
+            (px, py), (qx, qy) = self.centre(now), self.panel_centre()
+            ps.companion_home = (px - qx, py - qy, self.zoom)
+            if self.panel_end is None and ps.render is None:
+                self.panel_end = now  # Its grains fly home into the presence and fade there.
+            if self.panel_end is not None and now - self.panel_end > COMPANION_HOME:
+                self.panel_scene = self.panel_end = None
+
+    def left_room(self):
+        """What lies to the presence's right when it is not alone: the pair's block, or the wide panel."""
+        return self.block()[0] if self.mode == "pair" else self.panel()[0]
+
+    def label_shift(self, scene, now):
+        """How far, in scene units, the presence's label moves left of its centre so that it ends before the panel:
+        at the left, a long tool label at the presence's size would reach into it."""
+        if not scene.label or self.side(now) <= 0.0:
+            return 0.0
+        probe = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
+        half = (scene._label_sprite(probe, scene.label)[1] - 28) / 2  # Less the sprite's 14 px pad each side.
+        right = self.centre(now)[0] + half * self.zoom
+        return max(0.0, right - (self.left_room() - 12)) / self.zoom
+
+    def fan_zoom(self, scene):
+        """The presence's size while a send fan shows: COMPANION_SCALE when its widest name fits at both sides of the
+        stage, else as much smaller as it must be, so no name is cut more than overlay mode cuts it."""
+        ds, need = scene.dispatch, 0.0
+        for row in ds.rows:
+            if LETTERING:
+                need = max(need, ds._row_geometry(row, DISPATCH_MAX_W)[0][2])
+            else:
+                layout = Pango.Layout.new(PangoCairo.FontMap.get_default().create_context())
+                layout.set_font_description(_font(CAPTION_FONT.get_family() or "Noto Serif", 21, Pango.Weight.BOLD))
+                layout.set_text(_safe_utf8(row["name"]), -1)
+                need = max(need, layout.get_pixel_size()[0])
+        reach = DISPATCH_EDGE + DISPATCH_R + DISPATCH_REACH + DISPATCH_GAP + min(DISPATCH_MAX_W, need) + 4
+        return min(COMPANION_SCALE, self.w / 2 / reach)
+
+    def fan(self, scene, now):
+        """True while a send fan shows. The presence is in the middle, and the fan opens to both sides at the
+        presence's size, as overlay mode opens it."""
+        if not scene.dispatch_active(now):
+            return False
+        k = self.zoom
+        scene.monitor_width = self.w / k
+        scene.dispatch.layout_for_canvas(self.w / 2 / k, self.w / k, self.w / k)
+        return True
+
+    def title_text(self, scene, now):
+        """The panel's title for a running tool: its label and detail, or None."""
+        if scene.state != "thinking" or not scene.activity or scene.quiet or scene.dispatch_active(now) or (
+                ACTIVITY_FORMS.get(scene.activity) in devs_pack.SEND_FORMS and scene.fanned_at == scene.activity_at):
+            return None
+        return ACTIVITY_LABELS.get(scene.shown_activity(now), "THINKING"), scene.activity_detail
+
+    # ---- the panel scene: a diagram ----
+    def panel_centre(self):
+        x, y, w, h = self.room()
+        return x + w / 2, y + h / 2
+
+    def open_panel(self, presence, now):
+        """The panel scene, made now if there is none: its grains start where the presence's are, at their size, so
+        what it draws comes out of the presence."""
+        if self.panel_scene is not None and self.panel_end is None:
+            return self.panel_scene
+        ps = Scene(now)
+        ps.lift = 10 ** 4  # A diagram sits on the scene's centre, never moved down for the canvas's top.
+        ps.rest_pad = ps.lift + ORB / 2
+        ps.monitor_width = float(self.w)
+        x, y, w, h = self.room()
+        ps.diagram_room = (w, h)
+        ps.handle({"state": presence.state}, now)
+        ps.companion_home = None
+        tx, ty, _ = presence._targets(presence.form, now)
+        (px, py), (qx, qy) = self.centre(now), self.panel_centre()
+        n = min(len(tx), len(ps.x))
+        ps.x[:n] = [px - qx + v * COMPANION_SCALE for v in tx[:n]]
+        ps.y[:n] = [py - qy + v * COMPANION_SCALE for v in ty[:n]]
+        ps.form = ps.prev = presence.form
+        ps.companion_home = (px - qx, py - qy, COMPANION_SCALE)
+        self.panel_scene, self.panel_end = ps, None
+        return ps
+
+    def render(self, presence, spec, now):
+        """A render request on the stage: a diagram, a step or a clear, answered as Scene.render_command answers."""
+        ps = self.panel_scene if self.panel_end is None else None
+        if ps is None:
+            if not isinstance(spec, dict) or "diagram" not in spec:
+                return presence.render_command(spec, now)  # Nothing on screen: the scene's own answer.
+            ps = self.open_panel(presence, now)
+        answer = ps.render_command(spec, now)
+        if ps.render is None:
+            self.panel_end = self.panel_end or now
+        return answer
+
+    def answer_rect(self, natural_h=None, moved=None):
+        """The answer panel in the panel (x, y, w, h, cap) on the stage, as _panel_rect gives it: as tall as the
+        panel allows, centred on the horizon, or where the owner dragged it."""
+        bounds = self.panel()
+        x, _, w, h, cap = _panel_rect(bounds, bounds[0] + bounds[2] / 2, 0, None, natural_h, share=1.0)
+        return _panel_rect(bounds, bounds[0] + bounds[2] / 2, self.horizon() - h / 2, moved, natural_h, share=1.0)
+
+    def panel_alpha(self, now):
+        """The panel scene's opacity: whole until its content ends, then gone over COMPANION_HOME as its grains go home."""
+        if self.panel_end is None:
+            return 1.0
+        return _ease_away((now - self.panel_end - 0.25 * COMPANION_HOME) / (0.75 * COMPANION_HOME))
+
+    def panel_rect(self, now):
+        """Where the panel scene draws: the whole stage while its grains fly between the presence and the panel, else
+        the room alone, which is all a settled diagram needs."""
+        ps = self.panel_scene
+        settled = (ps is not None and ps.form == "render" and ps.render_end is None and now - ps.form_at > 1.6
+                   and self.panel_end is None)
+        return self.room() if settled else (0, 0, self.w, self.h)
+
+    # ---- the panel's text ----
+    def hud_rect(self):
+        """Where the title draws, on the stage: the pair's block and the stage to its right."""
+        x = self.block()[0] - 48
+        return x, 0, self.w - x, self.h
+
+    def hud_key(self, scene, now, dim=0.0):
+        """A key for what paint_hud draws. Equal keys paint the same pixels."""
+        title = None
+        if self.title and self.title_alpha > 0.0:
+            since = now - self.title[2]
+            title = (tuple(self.title[:2]), round(self.title_alpha, 3),
+                     round(min(since, COMPANION_LINE + 0.5 + REVEAL_SECONDS), 3))
+        return title, (scene.caption_key(_caption_w(), now, dim), self.caption_place(scene, now)), id(PALETTE), \
+            id(LETTERING)
+
+    def caption_place(self, scene, now):
+        """Where the captions go: their column's left edge and the top of their image on the stage, and whether they
+        align left. In the pair's block when Rook talks; centred under the pair when a tool's title holds the block,
+        and under the presence alone; in the wide panel, at its foot under a diagram."""
+        k, column = COMPANION_CAPTION, _caption_w() * COMPANION_CAPTION
+        if self.mode == "wide":
+            return self.panel()[0], self.caption_top(self.panel_scene is not None and self.panel_end is None), True
+        if self.mode == "pair" and self.title is None:
+            return self.block()[0], self.caption_top(False), True
+        slot = COMPANION_PAIR[0]
+        title = self.title_rect()
+        below = max(self.horizon() + slot / 2, title[1] + title[3] if title else 0.0) + self.BELOW
+        return self.w / 2 - column / 2, below - CAPTION_TOP * k, False
+
+    def guide_spot(self, scene):
+        """Where the held guide goes: its letters' centre and top in units of its size k, and k. It hangs under the
+        presence at the presence's size, under the resting loop at home and under the working form's label in a turn.
+        With the presence at the left it keeps to the left of the panel, a little smaller if it must."""
+        cx, cy = self.centre(scene.last)
+        k, room = COMPANION_SCALE, self.w - 2 * COMPANION_MARGIN
+        if self.side(scene.last) > 0.0:
+            room = self.left_room() - 2 * COMPANION_MARGIN
+            cx = COMPANION_MARGIN + room / 2
+        k = min(k, room / max(1, scene.guide_w))
+        x = min(max(cx, COMPANION_MARGIN + scene.guide_w * k / 2), self.w - COMPANION_MARGIN - scene.guide_w * k / 2)
+        y = cy / k + (scene.rest_y_offset() + GUIDE_REST_DY if scene.guide_shown[2] else ORB / 2 + 34) * (
+            COMPANION_SCALE / k)
+        return x / k, y, k
+
+    def guide_image(self, scene, scale):
+        """The held guide, as an image of the whole stage set at its size, and that size; None with no guide. It is
+        the overlay's own guide: its code, text and reveal."""
+        if not (scene.guide_shown and scene.guide_alpha > 0.0):
+            return None
+        x, y, k = self.guide_spot(scene)
+        image = cairo.ImageSurface(cairo.FORMAT_ARGB32, math.ceil(self.w * scale), math.ceil(self.h * scale))
+        image.set_device_scale(scale * k, scale * k)
+        scene.draw_guide(cairo.Context(image), x, y, scene.guide_shown[2])
+        return image, k
+
+    def caption_rect(self, scene):
+        """Where the captions take the pointer on the stage, to open the answer and show READ MORE, or None."""
+        if not scene.captions or not scene.caption_box or self.caption_at is None:
+            return None
+        bx, by, bw, bh = scene.caption_box
+        x, y = self.caption_at
+        k = COMPANION_CAPTION
+        return x + (self.CAPTION_PAD + bx) * k - 12, y + by * k - 8, bw * k + 24, bh * k + 40
+
+    def paint_hud(self, cr, scene, now, dim=0.0):
+        """The panel's text on the stage: the running tool's label over its hairline and detail, and the captions as a
+        left-aligned column COMPANION_CAPTION times their size, under a diagram when one shows."""
+        scale = cr.get_target().get_device_scale()[0]
+        self.paint_title(cr, now)
+        shown = self.caption_image(scene, now, scale, dim)
+        if shown is not None:
+            image, x, y = shown
+            cr.save()
+            cr.translate(x, y)
+            cr.scale(COMPANION_CAPTION, COMPANION_CAPTION)
+            cr.set_source_surface(image, 0, 0)
+            cr.paint()
+            cr.restore()
+
+    def caption_image(self, scene, now, scale, dim=0.0):
+        """The captions as their own image, set at COMPANION_CAPTION times their size so every word is crisp, and where its
+        top-left corner goes on the stage, on whole device pixels; None with no captions. Its logical size is
+        COMPANION_CAPTION times its own."""
+        if not scene.captions:
+            return None
+        pad, column = self.CAPTION_PAD, _caption_w()
+        x, y, left = self.caption_place(scene, now)
+        size = scale * COMPANION_CAPTION
+        probe = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1)
+        probe.set_device_scale(size, size)
+        foot = 0.0
+        for c in scene.captions:  # Laid out first, so the image is as tall as its lines and READ MORE need.
+            for page, _ in c.visible():
+                if page.scale != size or page.left != left:
+                    page.build(cairo.Context(probe), size, left)
+                foot = max(foot, max(line[2] for line in page.lines))
+        tall = max(CAPTION_H, CAPTION_TOP + foot + 48)
+        image = cairo.ImageSurface(cairo.FORMAT_ARGB32, math.ceil((column + 2 * pad) * COMPANION_CAPTION * scale),
+                                   math.ceil(tall * COMPANION_CAPTION * scale))
+        image.set_device_scale(size, size)
+        context = cairo.Context(image)
+        context.translate(pad, 0)
+        scene.draw_caption(context, column, now, dim, left)
+        x -= pad * COMPANION_CAPTION
+        self.caption_at = (round(x * scale) / scale, round(y * scale) / scale)
+        return image, *self.caption_at
+
+    def paint_title(self, cr, now):
+        """The running tool's title, its hairline and its detail, on the stage."""
+        if self.title and self.title_alpha > 0.0:
+            self._paint_title(cr, cr.get_target().get_device_scale()[0], self.block()[0], now)
+
+    def _paint_title(self, cr, scale, x0, now):
+        text, detail, since = self.title
+        t, alpha = now - since, LABEL_ALPHA * _ease_out(self.title_alpha)
+        key = ("own title", text, scale)
+        cache = self.__dict__.setdefault("_sprites", {})
+        if key not in cache:
+            if len(cache) > 32:
+                cache.clear()
+            if LETTERING:
+                kind = LETTERING["label"]
+                font, spacing = _grown(kind["font"], COMPANION_TITLE), kind["spacing"] * COMPANION_TITLE
+                sprite = _lettering_sprite(cr, _cased(text, "label"), scale, "label", grow=COMPANION_TITLE)[0]
+            else:
+                font, spacing = _grown(LABEL_FONT, COMPANION_TITLE), LABEL_SPACING * COMPANION_TITLE
+                sprite = _word_sprite(cr, text, scale, font, PALETTE["label"], spacing, PALETTE["label_halos"],
+                                      PALETTE["label_halo"], (PALETTE["label_outline"][0] * 1.6,
+                                                              PALETTE["label_outline"][1]))[0]
+            cache[key] = (sprite, _type_geometry(_cased(text, "label") if LETTERING else text, font, spacing))
+        sprite, geometry = cache[key]
+        ix, iy, iw, ih = geometry[0]
+        dkey = ("own detail", detail, scale)
+        if detail and dkey not in cache:
+            mono = _font(_terminal_family(), 17)
+            cache[dkey] = _word_sprite(cr, detail, scale, mono, filament.CHAMP if PALETTE is THEMES["dark"]
+                                       else PALETTE["label"], 0.0, PALETTE["text_halos"], PALETTE["text_halo"])
+        gap_line, gap_detail = self.TITLE_GAPS
+        top = self.title_rect()[1]
+        sx, sy = _device_round(cr, x0 - ix, top - iy)
+        cr.set_source_surface(sprite, sx, sy)
+        if LETTERING and LETTERING["reveal"] == "spread" and t < REVEAL_SECONDS:
+            cr.mask(_reveal_mask(geometry[0], t, "left", sx, sy, alpha))
+            _paint_reveal_rows(cr, _reveal_rows(geometry, t, "left", sx, sy))
+        else:
+            cr.paint_with_alpha(alpha)
+        # The hairline: a filament line that draws on from the title's left edge, brightest at its head while it
+        # runs, and fading out towards its far end.
+        line_y = round((top + ih + gap_line) * scale) / scale + 0.5 / scale
+        run = _ease_out((t - 0.12) / COMPANION_LINE)
+        length = self.block()[1]
+        if run > 0.0:
+            dark = PALETTE is THEMES["dark"]
+            gold = filament.GOLD if dark else filament.LIGHT[filament.GOLD]
+            hot = filament.HOT if dark else filament.LIGHT[filament.HOT]
+            end = x0 + length * run
+            fade = _ease_out(self.title_alpha)
+            for width, a in ((7.0, 0.06), (3.0, 0.14), (1.0 / scale, 0.95)):
+                grad = cairo.LinearGradient(x0, 0, x0 + length, 0)
+                grad.add_color_stop_rgba(0.0, *gold, a * fade)
+                grad.add_color_stop_rgba(0.55, *gold, a * 0.7 * fade)
+                grad.add_color_stop_rgba(1.0, *gold, 0.0)
+                cr.set_source(grad)
+                cr.set_line_width(width)
+                cr.set_line_cap(cairo.LINE_CAP_ROUND if width > 1.5 else cairo.LINE_CAP_BUTT)
+                cr.move_to(x0, line_y)
+                cr.line_to(end, line_y)
+                cr.stroke()
+            if run < 1.0:  # The head: a short white-hot run that cools as the line finishes.
+                head = cairo.LinearGradient(end - 60, 0, end, 0)
+                head.add_color_stop_rgba(0.0, *hot, 0.0)
+                head.add_color_stop_rgba(1.0, *hot, 0.9 * (1 - run) * fade)
+                cr.set_source(head)
+                cr.set_line_width(1.6)
+                cr.move_to(max(x0, end - 60), line_y)
+                cr.line_to(end, line_y)
+                cr.stroke()
+        if detail:
+            dsprite, baseline, pad = cache[dkey]
+            k = _ease_out((t - 0.35) / 0.35) * _ease_out(self.title_alpha)
+            if k > 0.0:
+                cr.set_source_surface(dsprite, *_device_round(cr, x0 - pad, line_y + gap_detail - 14))
+                cr.paint_with_alpha(0.8 * k)
 
 
 def _view_media_rect(rect, p):
@@ -8159,6 +8855,7 @@ layout(std430, binding = 3) buffer Rows { float row[]; };  // Instance rows for 
 layout(std430, binding = 4) buffer Kicks { vec4 kick[]; };  // instance, dvx, dvy, loose until
 layout(std430, binding = 5) buffer Targets { vec4 target[]; };  // x, y, glow, straight per grain; then the old form's
 uniform float now_t, dt, pace, cohesion, jitter, extra, start_t, dscale;
+uniform vec2 push;  // Scene.push: an acceleration every grain feels, as the companion stage's glide carries the presence.
 uniform int steps, count, kicks, rest_every, has_old, unloose;
 // Scene._move: each grain's spring pulls it to its target, after its own delay (the old form's target until then),
 // along a slight curve at first, with its own shimmer of jitter; a grain kicked loose has a weak spring for a while.
@@ -8178,7 +8875,7 @@ void main() {
     vec2 jit = jitter * vec2(sin(now_t * g.spring.y + g.spring.z), cos(2.0 * now_t * g.spring.y + g.spring.w));
     for (int n = 0; n < steps; n++) {
         vec2 d = goal.xy - g.pos.xy;
-        vec2 a = k * d - 1.1 * w * g.pos.zw + bend * vec2(-d.y, d.x) + jit;
+        vec2 a = k * d - 1.1 * w * g.pos.zw + bend * vec2(-d.y, d.x) + jit + push;
         g.pos.zw += a * dt;
         g.pos.xy += g.pos.zw * dt;
     }
@@ -8967,7 +9664,8 @@ class _DustGL:
         place = None
         count, epoch = len(self.spring_idx), self.spring_epoch
         self._set(prog, count=count, rest_every=_rest_every())
-        for now, dt, steps, pace, cohesion, jitter, extra, kicks, targets, old, start, dscale, unloose in scene.spring_steps:
+        for (now, dt, steps, pace, cohesion, jitter, extra, kicks, targets, old, start, dscale, unloose,
+             push) in scene.spring_steps:
             if kicks:
                 place = place or {i: k for k, i in enumerate(self.spring_idx)}
                 self._upload(self.kick_buf, [v for i, kx, ky, until in kicks
@@ -8976,7 +9674,7 @@ class _DustGL:
             self._set(prog, now_t=float(now - epoch), dt=float(dt), steps=steps, pace=float(pace),
                       cohesion=float(cohesion), jitter=float(jitter), extra=float(extra), kicks=len(kicks),
                       start_t=float(start - epoch), dscale=float(dscale), has_old=1 if old else 0,
-                      unloose=1 if unloose else 0)
+                      unloose=1 if unloose else 0, push=(float(push[0]), float(push[1])))
             gl.DispatchCompute((count + 63) // 64, 1, 1)
             gl.MemoryBarrier(0xFFFFFFFF)
         scene.spring_steps.clear()
@@ -10405,6 +11103,12 @@ class Overlay(Gtk.Application):
         self._focus_name = None
         self._focus_why = ""
         self._focus_move = None
+        self.companion_screen = None  # The companion_screen setting: the monitor Rook lives on alone, or None to follow focus.
+        # While it is connected, its stage (CompanionStage): the window covers it, and the presence and the panel live in it.
+        self.companion_stage, self._panel_gl, self._hud = None, None, {}
+        # Companion Screen mode's viewer, on the focused monitor while media shows: its scene, and that monitor's
+        # (monitor, working centre, free bounds, scale). None in overlay mode, where the viewer is Rook's own.
+        self.view_scene = self.view_place = None
         # The media viewer: its window, the media showing, the one it replaces while that leaves, the line under the
         # box, the file being checked and decoded in a worker thread, and when a video ended.
         self.viewer = None
@@ -10591,6 +11295,7 @@ class Overlay(Gtk.Application):
         lower.add_overlay(stack)
         lower.set_measure_overlay(stack, True)
         column.append(lower)
+        self.lower, self._stage_box = lower, None
 
         win.set_child(column)
         win.connect("map", lambda *_: setattr(self, "_region_key", None))
@@ -10614,8 +11319,17 @@ class Overlay(Gtk.Application):
                 self.return_at = 0.0
             return
         in_game = self.wow and self.game_focused
-        monitor, left, top, lift, height, self.scene.rest_pad, game, self.bounds = _placement(
-            self.win.get_display(), in_game)
+        placed = _placement(self.win.get_display(), in_game, self.companion_screen)
+        if placed[7] is None and self.monitor is not None:
+            # Hyprland listed no monitor, as when hyprctl fails or is slow. Rook stays where it is, on its companion
+            # stage too: otherwise it would draw at overlay size, while dark unseen, until the next turn ends.
+            print(f"stayed on {self.monitor.get_connector()}: Hyprland listed no monitor when {why}", file=sys.stderr,
+                  flush=True)
+            return
+        monitor, left, top, lift, height, self.scene.rest_pad, game, self.bounds = placed
+        pinned = self._pinned()
+        in_game = in_game and not pinned  # The companion screen wins over the game window.
+        self._use_stage(CompanionStage(self.bounds[2:]) if pinned and self.bounds else None)
         old = self.monitor.get_connector() if self.monitor is not None else None
         new = monitor.get_connector() if monitor is not None else None
         if new != old:
@@ -10623,7 +11337,8 @@ class Overlay(Gtk.Application):
         self.monitor, self.left, self.top = monitor, left, top
         self.home_xy = (left, top)
         if self.bounds is not None:
-            self.scene.monitor_width = float(self.bounds[2])
+            # On the companion stage the presence's own units are COMPANION_SCALE px: a send fan measures in them.
+            self.scene.monitor_width = float(self.bounds[2]) / (COMPANION_SCALE if self.companion_stage else 1)
         if in_game != self.in_game:
             # The look changes with the place, so a turn that ends after focus moved keeps one look throughout.
             self.in_game = in_game
@@ -10635,8 +11350,9 @@ class Overlay(Gtk.Application):
         # At home on the desktop Rook sits at the centre of the free area, where the compositor centres a window that
         # only the top edge anchors. A send's fan then widens the window about Rook in the commit that draws the new
         # width, and no margin moves while it shows (see _size_canvas). Elsewhere the left margin places it.
-        self._centred = left is None or (game is None and self.bounds is not None
-                                         and abs(left + WIDTH / 2 - (self.bounds[0] + self.bounds[2] / 2)) <= 0.5)
+        self._centred = self.companion_stage is None and (left is None or (
+            game is None and self.bounds is not None
+            and abs(left + WIDTH / 2 - (self.bounds[0] + self.bounds[2] / 2)) <= 0.5))
         if self._centred:
             self._dispatch_cx = None
         elif self._dispatch_cx is not None:  # A fan's wide window: the margin puts Rook home, not the window's edge.
@@ -10646,7 +11362,8 @@ class Overlay(Gtk.Application):
             LayerShell.set_margin(self.win, LayerShell.Edge.LEFT, self.left)
         if lift != self.scene.lift:
             self.scene.lift = lift
-            self.area.set_content_height(lift + ORB_H)
+            if self.companion_stage is None:
+                self.area.set_content_height(lift + ORB_H)
         if self.answer_open:
             self._answer_keyboard()
             self._place_answer()
@@ -10816,7 +11533,10 @@ class Overlay(Gtk.Application):
     def _canvas_cx(self, w):
         """The presence's x in the main area, w wide and centred in the window: its x in the window, less the area's.
         From the window's laid-out width, so a frame that GTK draws before a resize lands keeps the presence in place.
-        A window the compositor centres has the presence at its centre, and the area is centred in it."""
+        A window the compositor centres has the presence at its centre, and the area is centred in it. On the own
+        stage the area is the stage, and the presence is where the stage has it."""
+        if getattr(self, "companion_stage", None) is not None:  # The send checks drive this with a stand-in window.
+            return self.companion_stage.centre(self.scene.last)[0]
         if self._centred:
             return w / 2.0
         x = float(self._dispatch_cx) if self._dispatch_cx is not None else WIDTH / 2.0
@@ -10825,6 +11545,10 @@ class Overlay(Gtk.Application):
     def _draw_main(self, _area, cr, w, _h):
         now = time.monotonic()
         self._shown_at = now
+        if self.companion_stage is not None:
+            if not (self.reader_box is not None and self.reader_ready) and self.scene.swarm_vis > 0.002:
+                self._draw_stage(cr, now)
+            return
         # While the reading surface draws or the viewer has faded the main swarm out, draw nothing here.
         if not (self.reader_box is not None and self.reader_ready) and self.scene.swarm_vis > 0.002:
             centre = (self._canvas_cx(w), self.scene.lift + ORB / 2)
@@ -10870,6 +11594,26 @@ class Overlay(Gtk.Application):
         win.connect("map", self._viewer_mapped)
         self.viewer, self.viewer_area = win, area
 
+    def _vs(self):
+        """The scene the viewer lives in: in Companion Screen mode its own (view_scene), on the focused monitor, so the
+        presence stays on the companion screen; else the presence's own scene."""
+        return self.view_scene if self.view_scene is not None else self.scene
+
+    def _view_centre(self):
+        """The point the viewer's box hangs from, in its window: where Rook works on the focused monitor in Companion
+        Screen mode, as overlay mode has it there, else Rook's own working centre."""
+        return self.view_place[1] if self.view_place is not None else self._centre()
+
+    def _view_scale(self):
+        return self.view_place[3] if self.view_place is not None else self._monitor_scale()
+
+    def _focused_place(self):
+        """The focused monitor as overlay mode places Rook on it: (monitor, working centre, free bounds, scale)."""
+        monitor, left, _top, lift, _h, _rest, _game, bounds = _placement(
+            self.win.get_display(), self.wow and self.game_focused)
+        scale = monitor.get_scale() if monitor is not None and hasattr(monitor, "get_scale") else 1.0
+        return monitor, ((left or 0) + WIDTH / 2, lift + ORB / 2), bounds or (0, 0, 1920, 1080), scale
+
     def _viewer_mapped(self, *_):
         self._viewer_region = None
         self.viewer_ready = self.viewer.get_surface() is not None
@@ -10894,17 +11638,20 @@ class Overlay(Gtk.Application):
         title = " ".join(title.split()) if isinstance(title, str) else ""
         self._media_job += 1
         job, bounds, scale = self._media_job, self.bounds or (0, 0, 1920, 1080), self._monitor_scale()
+        place = self._focused_place() if self.companion_stage is not None else None
+        if place is not None:  # Companion Screen mode: on the focused monitor, sized for it.
+            bounds, scale = place[2], place[3]
 
         def load():
             try:
-                self._media_loaded = (job, path, title, _load_media(path, bounds, scale), None)
+                self._media_loaded = (job, path, title, (*_load_media(path, bounds, scale), place), None)
             except _MediaError as error:
                 self._media_loaded = (job, path, title, None, str(error))
             except Exception as error:  # A broken file must never take the overlay down.
                 self._media_loaded = (job, path, title, None, f"Rook could not open that file: {error}.")
         threading.Thread(target=load, daemon=True).start()
 
-    def _start_view(self, path, title, box, media_rect, media):
+    def _start_view(self, path, title, box, media_rect, media, place=None):
         now = time.monotonic()
         if self.quitting or self.left is None:  # Dark does not refuse it.
             media.close()
@@ -10913,8 +11660,19 @@ class Overlay(Gtk.Application):
             return
         self._jump_home()
         self.flight = self.return_at = None
-        cx, cy = self._centre()
-        scene, old = self.scene, self.media
+        if self.companion_stage is not None:
+            # Companion Screen mode: the viewer opens on the focused monitor, as overlay mode shows it there, in a scene
+            # of its own whose frame gathers at the box. Rook stays on the companion screen with its captions.
+            self.view_place = place or self._focused_place()
+            if self.view_scene is None:
+                self.view_scene = Scene(now)
+                self.view_scene.handle({"state": "ready"}, now)
+                cx, cy = self.view_place[1]
+                for i in range(len(self.view_scene.x)):  # The frame gathers from the box, with no flight from Rook.
+                    self.view_scene.x[i] = box[0] + box[2] / 2 - cx + (i % 23 - 11)
+                    self.view_scene.y[i] = box[1] + box[3] / 2 - cy + (i % 17 - 8)
+        cx, cy = self._view_centre()
+        scene, old = self._vs(), self.media
         was_closing = scene.view is not None and scene.view.closing is not None
         replacing = scene.view is not None and old is not None
         scene.open_view(now, (box[0] - cx, box[1] - cy, box[2], box[3]),
@@ -10935,8 +11693,9 @@ class Overlay(Gtk.Application):
             old.close()
         self.media, self.media_path, self.media_title = media, path, title
         self.media_paused, self._media_ended_at = False, None
-        if self.monitor is not None:
-            LayerShell.set_monitor(self.viewer, self.monitor)
+        monitor = self.view_place[0] if self.view_place is not None else self.monitor
+        if monitor is not None:
+            LayerShell.set_monitor(self.viewer, monitor)
         self._viewer_hovered(self._viewer_hover and replacing)  # A new viewer waits for the pointer to come.
         self.viewer.set_visible(True)
         self._viewer_region = None
@@ -10948,10 +11707,10 @@ class Overlay(Gtk.Application):
         still loading. A hand close, an end or an error closes what shows, and a newer show still opens."""
         if why == "rook":
             self._media_job += 1
-        view = self.scene.view
+        view = self._vs().view
         if view is None or view.closing is not None:
             return
-        self.scene.close_view(time.monotonic())
+        self._vs().close_view(time.monotonic())
         if self.media is not None and self.media.kind == "video":
             self.media.pause()
         self._viewer_hover = False
@@ -10970,10 +11729,10 @@ class Overlay(Gtk.Application):
 
     def _toggle_pause(self):
         media = self.media
-        if media is None or media.kind == "image" or self.scene.view is None or self.scene.view.closing is not None:
+        if media is None or media.kind == "image" or self._vs().view is None or self._vs().view.closing is not None:
             return
         if media.kind == "animation":
-            t = time.monotonic() - self.scene.view.media_at
+            t = time.monotonic() - self._vs().view.media_at
             media.pause(t) if media.playing else media.play(t)
             self.media_paused = not media.playing
         elif media.playing:
@@ -10986,8 +11745,8 @@ class Overlay(Gtk.Application):
     def _viewer_quiet(self, now):
         """True while the open viewer moves only slowly: no turn. Its dust then moves VIEW_REST_FPS times a second; a
         video's frames come in on the display's own clock (see _video_frame)."""
-        v = self.scene.view
-        return v is not None and v.settled(now) and self.scene.state in ("ready", "hidden", "result")
+        v = self._vs().view
+        return v is not None and v.settled(now) and self._vs().state in ("ready", "hidden", "result")
 
     def _step_viewer(self, now):
         """Take a file the worker has finished, run the video (start, duck under a turn, end), let a replaced media go,
@@ -11002,7 +11761,7 @@ class Overlay(Gtk.Application):
                 self._emit({"event": "show_error", "path": path if isinstance(path, str) else "", "error": error})
             else:
                 self._start_view(path, title, *result)
-        view, media = self.scene.view, self.media
+        view, media = self._vs().view, self.media
         if view is not None and media is not None and media.kind == "video":
             media.poll()
             if media.error:
@@ -11026,10 +11785,15 @@ class Overlay(Gtk.Application):
         if self.viewer is None or not self.viewer.get_visible():
             return
         if view is None:
-            # The ring has reached home: the main window draws the swarm again.
+            # The ring has reached home: the main window draws the swarm again. A companion screen's viewer surface on
+            # the focused monitor goes with its scene; the presence never left the companion screen.
             self.viewer.set_visible(False)
             self.viewer_ready = False
             self._drop_media()
+            if self.view_scene is not None:
+                self.view_scene = self.view_place = None
+                self._edges = None
+                return
             self._place("the viewer closed")
             return
         self.viewer.set_opacity(self.opacity)
@@ -11041,7 +11805,7 @@ class Overlay(Gtk.Application):
         appsink keeps only the newest frame, so a late one is dropped, never queued. The rest of the viewer is drawn
         from the dust strips already made (see _snapshot_viewer), so a frame costs little."""
         media = self.media
-        if media is None or media.kind != "video" or not media.playing or self.scene.view is None:
+        if media is None or media.kind != "video" or not media.playing or self._vs().view is None:
             self._video_clock = None
             return False
         version = media.version
@@ -11053,17 +11817,17 @@ class Overlay(Gtk.Application):
     def _viewer_rects(self, now):
         """Where the viewer takes the pointer, in its own coordinates: the box once it is open, the close mark of a
         video, and the captions while they can open the answer."""
-        view = self.scene.view
+        view = self._vs().view
         if view is None or view.closing is not None or view.opened(now) < 0.5:
             return []
-        cx, cy = self._centre()
+        cx, cy = self._view_centre()
         bx, by, bw, bh = view.box(now)
         rects = [(cx + bx, cy + by, bw, bh)]
         if (row := self._view_controls(now, always=True).get("row")) is not None:
             rects.append(row)
-        if self.scene.captions and self.scene.caption_box and self.details.strip() and not self.answer_open:
-            ox, oy = _view_caption_origin(self.scene, now, (cx, cy))
-            x, y, w, h = self.scene.caption_box
+        if self._vs().captions and self._vs().caption_box and self.details.strip() and not self.answer_open:
+            ox, oy = _view_caption_origin(self._vs(), now, (cx, cy))
+            x, y, w, h = self._vs().caption_box
             rects.append((ox + x - 12, oy + y - 8, w + 24, h + 40))
         return [tuple(int(round(v)) for v in rect) for rect in rects]
 
@@ -11079,7 +11843,7 @@ class Overlay(Gtk.Application):
 
     def _viewer_clicked(self, _gesture, _n, x, y):
         now = time.monotonic()
-        view = self.scene.view
+        view = self._vs().view
         if view is None or view.closing is not None:
             return
         rects = self._viewer_rects(now)
@@ -11151,11 +11915,11 @@ class Overlay(Gtk.Application):
         pointer, "play" and "scrub" show for a clip or a video, "open" for any file, and "close", an X in the box's
         top-right corner. Empty while the pointer is elsewhere, unless always, which the input region uses so the
         pointer can reach the row before the controls show."""
-        view, media = self.scene.view, self.media
+        view, media = self._vs().view, self.media
         if (not (always or self._viewer_hover) or media is None or view is None or view.closing is not None
                 or view.opened(now) < 0.5):
             return {}
-        cx, cy = self._centre()
+        cx, cy = self._view_centre()
         bx, by, bw, bh = view.box(now)
         x, y, yc = cx + bx, cy + by + bh, cy + by + bh + VIEW_LINE_DY
         controls = {"row": (x - 7, y, bw + 14, VIEW_LINE_DY + 14)}
@@ -11169,7 +11933,7 @@ class Overlay(Gtk.Application):
 
     def _media_progress(self, now):
         """How far the clip or video has played, from 0 to 1, or None."""
-        media, view = self.media, self.scene.view
+        media, view = self.media, self._vs().view
         if media is None or view is None or media.kind == "image":
             return None
         if media.kind == "animation":
@@ -11189,7 +11953,7 @@ class Overlay(Gtk.Application):
         to = max(0.0, min(1.0, (x + dx - scrub[0]) / max(1, scrub[2])))
         media = self.media
         if media.kind == "animation":
-            media.seek(to * (media.total or media.length), now - self.scene.view.media_at)
+            media.seek(to * (media.total or media.length), now - self._vs().view.media_at)
         elif (where := media.where()) is not None:
             media.seek(to * where[1])
             self._media_ended_at = None
@@ -11294,7 +12058,8 @@ class Overlay(Gtk.Application):
     def _surface_drawing(self):
         """True while the dust surface draws the main window's dust: it is up, the chip runs the grains (or flipbook),
         and the window shows them whole (no viewer fade, no reading surface, no fade)."""
-        return (self._surface is not None and (self.scene.springs_on_gpu or self.scene.pack_kind == "flipbook")
+        return (self._surface is not None and self.companion_stage is None
+                and (self.scene.springs_on_gpu or self.scene.pack_kind == "flipbook")
                 and self.opacity == 1.0 and self.scene.swarm_vis >= 1.0
                 and not (self.reader_box is not None and self.reader_ready) and not self._viewer_drawing())
 
@@ -11345,6 +12110,8 @@ class Overlay(Gtk.Application):
         the grains in one GL texture, as draw_swarm paints them, and the labels in Cairo over them. False when Cairo
         draws the area instead: a turn, the viewer or the reading surface drawing the grains, or no GL."""
         scene = self.scene
+        if self.companion_stage is not None:
+            return self._snapshot_stage(snap, self._monitor_scale())
         if self._surface is not None and self._surface_drawing():
             # The dust surface draws the dust; GTK draws only the text over it.
             self._append_labels(snap, w, h, self._monitor_scale())
@@ -11456,11 +12223,11 @@ class Overlay(Gtk.Application):
         draw them: the GL frame is not chosen, or GL failed, which is logged once and leaves Cairo drawing for good."""
         if not self._dust_on_gpu():
             return False
-        scene = self.scene
+        scene = self._vs()
         try:
             if self._dust_gl is None:
                 self._dust_gl = _DustGL(self.viewer.get_display())
-            parts = self._dust_gl.draw(scene, rects, scene.moved_at, centre, self._monitor_scale(), clips=clips)
+            parts = self._dust_gl.draw(scene, rects, scene.moved_at, centre, self._view_scale(), clips=clips)
         except Exception as error:  # No GL, or a driver error: Cairo draws the frame from here on.
             print(f"the viewer's GL frame failed, so Cairo draws it: {error}", file=sys.stderr, flush=True)
             self._dust_gl = False
@@ -11476,9 +12243,9 @@ class Overlay(Gtk.Application):
     def _snapshot_viewer(self, snap, w, h):
         """Compose one viewer frame: black box, media texture, four narrow edge strips of dust, title line, and captions.
         Every dust grain sits on the box edge and is painted at most once, via GL or single-pass Cairo strips."""
-        now, scene = time.monotonic(), self.scene
+        now, scene = time.monotonic(), self._vs()
         view = scene.view
-        cx, cy = centre = self._centre()
+        cx, cy = centre = self._view_centre()
 
         def cairo_node(x, y, nw, nh):
             return snap.append_cairo(Graphene.Rect().init(x, y, max(0.0, nw), max(0.0, nh)))
@@ -11632,10 +12399,243 @@ class Overlay(Gtk.Application):
         """A backstop once a second: ask Hyprland which monitor has focus, so a missed event or a lost event socket
         never leaves Rook behind. A socket request costs well under a millisecond; it starts no process."""
         monitors = _hypr_socket("j/monitors")
-        name = next((m.get("name") for m in monitors if m.get("focused")), None) if isinstance(monitors, list) else None
+        # While the companion screen is connected Rook belongs there, so this also brings Rook back when it is plugged in.
+        pin = desk.companion_screen_monitor(monitors, self.companion_screen)
+        name = pin["name"] if pin else next((m.get("name") for m in monitors if m.get("focused")), None) \
+            if isinstance(monitors, list) else None
         if name and self.monitor is not None and name != self.monitor.get_connector() and self._focus_move is None:
-            self._follow(name, "the focus check found it there")
+            self._follow(name, "the companion screen is connected" if pin else "the focus check found it there")
         return True
+
+    def _set_companion_screen(self, pin):
+        """The companion_screen setting changed to pin, a monitor or None: Rook moves at once, at rest or in a turn."""
+        if pin == self.companion_screen:
+            return
+        self.companion_screen = pin
+        if self.scene.is_home(time.monotonic(), self._held()):
+            self._place("the companion_screen setting changed")
+        else:
+            self._regather("the companion_screen setting changed")
+
+    def _use_stage(self, stage):
+        """Live on the companion stage (an CompanionStage), or leave it (None): the window covers the stage, the captions move into
+        its panel as a left-aligned column, and the presence draws at COMPANION_SCALE. A stage of the same size keeps its
+        place in the turn."""
+        global CAPTION_LEFT, CAPTION_COLUMN
+        old = self.companion_stage
+        if stage is None and old is None or (
+                stage is not None and old is not None and (stage.w, stage.h) == (old.w, old.h)):
+            return
+        self.companion_stage, self._hud = stage, {}
+        column = _companion_column((stage.w, stage.h)) if stage is not None else None
+        if (stage is None) != (old is None) or column != CAPTION_COLUMN:
+            CAPTION_LEFT, CAPTION_COLUMN = stage is not None, column  # The captions run from the block to the margin.
+            self.scene.refont()
+        scene = self.scene
+        scene.companion_hud, scene.push, scene.diagram_room = stage is not None, (0.0, 0.0), None
+        if stage is None:
+            self._stage_widgets(None)
+            self._win_width = WIDTH
+            self.column.set_size_request(WIDTH, -1)
+            self.area.set_content_width(ORB_W)
+            self.area.set_content_height(scene.lift + ORB_H)
+            self.caption_area.set_visible(True)
+            return
+        scene.diagram_room = stage.room()[2:]
+        self._win_width = round(stage.w)
+        self.column.set_size_request(round(stage.w), -1)
+        self.area.set_content_width(round(stage.w))
+        self.area.set_content_height(round(stage.h))
+        self.caption_area.set_visible(False)  # The captions draw in the stage's panel (see _snapshot_stage).
+        self._stage_widgets(stage)
+
+    def _stage_widgets(self, stage):
+        """On the companion stage the card lies over the stage, centred in its panel and on its horizon, instead of
+        under the presence; off it, the window's widgets go back as they were built."""
+        if (stage is not None) == (self._stage_box is not None):
+            if stage is not None:
+                self._place_card(stage)
+            return
+        column, area, lower = self.column, self.area, self.lower
+        if stage is not None:
+            column.remove(area)
+            column.remove(lower)
+            self._stage_box = Gtk.Overlay()
+            self._stage_box.set_child(area)
+            self._stage_box.add_overlay(lower)
+            column.append(self._stage_box)
+            self._place_card(stage)
+            return
+        box, self._stage_box = self._stage_box, None
+        box.remove_overlay(lower)
+        box.set_child(None)
+        column.remove(box)
+        column.append(area)
+        column.append(lower)
+        lower.set_halign(Gtk.Align.CENTER)
+        lower.set_valign(Gtk.Align.FILL)
+        lower.set_margin_start(0)
+        lower.set_margin_bottom(0)
+
+    def _place_card(self, stage):
+        x, _, w, _ = stage.panel()
+        lower = self.lower
+        lower.set_halign(Gtk.Align.START)
+        lower.set_valign(Gtk.Align.CENTER)
+        lower.set_margin_start(max(0, round(x + (w - CARD_W) / 2 - 12)))  # The card has 12 px margins.
+        lower.set_margin_bottom(round(2 * (stage.h / 2 - stage.horizon())))  # Centred on the horizon.
+
+    def _panel_dust(self):
+        """The panel scene's own GL frame, made on first use; None without GL."""
+        if self._panel_gl is None and self._gl() is not None:
+            try:
+                self._panel_gl = _DustGL(self.viewer.get_display())
+            except Exception as error:
+                print(f"the stage panel's GL frame failed: {error}", file=sys.stderr, flush=True)
+                self._panel_gl = False
+        return self._panel_gl or None
+
+    def _step_stage(self, now):
+        """Before the scene steps: the stage's choreography, and the panel scene's own step."""
+        stage = self.companion_stage
+        # Media shows on the main screen (view_scene), not in the panel, so only the answer panel and a card count.
+        stage.step(self.scene, now, extra=self.answer_open or self.card.get_visible())
+        ps, gl = stage.panel_scene, self._panel_dust()
+        if ps is None:
+            return
+        if gl is not None and ps.spring_back is None:
+            ps.spring_back = lambda: gl.read_springs(ps)
+        ps.spring_gl = gl is not None
+        if ps.springs_on_gpu and ps.spring_gl:
+            gl.follow(ps)
+        ps.step(now)
+
+    def _snapshot_stage(self, snap, scale):
+        """The companion stage's frame: the panel scene's dust and names, the presence at COMPANION_SCALE and its label, then the
+        panel's title and captions, each a texture drawn again only when it changes. False when Cairo must draw."""
+        stage, scene, gl = self.companion_stage, self.scene, self._gl()
+        if gl is None or not scene.springs_on_gpu or scene.swarm_vis <= 0.002:
+            return False
+        now = scene.last
+        self._shown_at = time.monotonic()
+        ps, pgl = stage.panel_scene, self._panel_dust()
+        if ps is not None and pgl is not None and (alpha := stage.panel_alpha(now)) > 0.002:
+            x, y, w, h = stage.panel_rect(now)
+            qx, qy = stage.panel_centre()
+            texture = pgl.draw_main(ps, w, h, (qx - x, qy - y), scale, ps.main_scrim(scale, qx - x, qy - y))
+            snap.push_opacity(alpha)
+            snap.append_texture(texture, Graphene.Rect().init(x, y, texture.get_width() / scale,
+                                                               texture.get_height() / scale))
+            for text, nx, ny, a, grow in ps.diagram_names(now):
+                key = (text, scale, grow, id(LETTERING), id(PALETTE))
+                if key not in self._name_textures:
+                    if len(self._name_textures) > 64:
+                        self._name_textures.clear()
+                    sprite = ps._diagram_sprite(self._probe_cr, text, scale, grow)
+                    self._name_textures[key] = (DispatchState._surface_to_texture(sprite),
+                                                sprite.get_width() / scale, sprite.get_height() / scale)
+                texture, tw, th = self._name_textures[key]
+                snap.push_opacity(min(1.0, a))
+                snap.append_texture(texture, Graphene.Rect().init(round((qx + nx - 14) * scale) / scale, round(
+                    (qy + ps.render["dy"] + ny - 14) * scale) / scale, tw, th))
+                snap.pop()
+            snap.pop()
+        fan = stage.fan(scene, now)
+        (bx, by, bw, bh), centre = stage.box(now, scale, wide=fan)
+        k = stage.zoom
+        self._springs_to(gl)
+        texture = gl.draw_main(scene, bw / k, bh / k, centre, scale * k, scene.main_scrim(scale * k, *centre))
+        snap.append_texture(texture, Graphene.Rect().init(bx, by, bw, bh))
+        if fan:  # The fan's names, at the presence's size and set at that size, in the panel.
+            snap.save()
+            snap.translate(Graphene.Point().init(bx, by))
+            snap.scale(k, k)
+            scene.dispatch.append_gl_overlay(snap, centre[0], centre[1] + scene.dispatch_y_offset(), bw / k, now,
+                                             stage.w / k, scale * k, PALETTE, is_nova=(scene.pack_kind == "flipbook"))
+            snap.restore()
+        hud = self._hud
+
+        def layer(name, key, paint, rect):
+            """A texture of rect on the stage, painted again only when its key changes."""
+            if hud.get(name, (None,))[0] != key:
+                x, y, w, h = rect
+                image = cairo.ImageSurface(cairo.FORMAT_ARGB32, math.ceil(w * scale), math.ceil(h * scale))
+                image.set_device_scale(scale, scale)
+                cr = cairo.Context(image)
+                cr.translate(-x, -y)
+                paint(cr)
+                image.flush()
+                hud[name] = (key, DispatchState._surface_to_texture(image), rect)
+            if hud[name][1] is not None:
+                snap.append_texture(hud[name][1], Graphene.Rect().init(*hud[name][2]))
+
+        label_key = (scene.label, round(scene.label_alpha, 3), min(REVEAL_SECONDS, round(now - scene.label_at, 3)),
+                     id(PALETTE), id(scene.label_sprites), scale, round(centre[0], 2), round(centre[1], 2), bw,
+                     round(stage.label_shift(scene, now), 2))
+        if scene.label and scene.label_alpha > 0.01:
+            def label(cr):
+                cr.translate(bx, by)
+                cr.scale(k, k)  # The label at the presence's size, set at that size so it stays crisp.
+                image = cairo.ImageSurface(cairo.FORMAT_ARGB32, math.ceil(bw * scale), math.ceil(bh * scale))
+                image.set_device_scale(scale * k, scale * k)
+                scene._label(cairo.Context(image), centre[0] - stage.label_shift(scene, now), centre[1])
+                cr.set_source_surface(image, 0, 0)
+                cr.paint()
+            layer("label", label_key, label, (bx, by, bw, bh))
+        guide_key = scene.guide_key() if scene.guide_shown else None
+        if guide_key is not None:  # The held guide under the presence, at its size, at home and in a turn.
+            def guide(cr):
+                if (shown := stage.guide_image(scene, scale)) is not None:
+                    cr.scale(shown[1], shown[1])
+                    cr.set_source_surface(shown[0], 0, 0)
+                    cr.paint()
+            layer("guide", (guide_key, stage.guide_spot(scene), scale), guide, (0, 0, stage.w, stage.h))
+        dim = self._caption_dim()  # The captions dim under the card and the answer panel, which lie over them.
+        title, captions = stage.hud_key(scene, now, dim)[:2]
+        if title is not None:
+            layer("title", (title, id(PALETTE), id(LETTERING), scale), lambda cr: stage.paint_title(cr, now),
+                  stage.hud_rect())
+        if captions[0] is not None:
+            if hud.get("captions", (None,))[0] != (captions, scale):
+                shown = stage.caption_image(scene, now, scale, dim)
+                shown[0].flush()
+                hud["captions"] = ((captions, scale), DispatchState._surface_to_texture(shown[0]), (
+                    shown[1], shown[2], shown[0].get_width() / scale, shown[0].get_height() / scale))
+            snap.append_texture(hud["captions"][1], Graphene.Rect().init(*hud["captions"][2]))
+        return True
+
+    def _draw_stage(self, cr, now):
+        """The companion stage in Cairo, when GL cannot draw it: as _snapshot_stage, the presence drawn at
+        COMPANION_SCALE into an image set at that size, so its grains, glow and label grow and stay crisp."""
+        stage, scene = self.companion_stage, self.scene
+        scale = cr.get_target().get_device_scale()[0]
+        ps = stage.panel_scene
+        if ps is not None and (alpha := stage.panel_alpha(now)) > 0.002:
+            cr.push_group()
+            ps.draw_swarm(cr, 0, now, centre=stage.panel_centre())
+            cr.pop_group_to_source()
+            cr.paint_with_alpha(alpha)
+        k = stage.zoom
+        (bx, by, bw, bh), centre = stage.box(now, scale, wide=stage.fan(scene, now))
+        image = cairo.ImageSurface(cairo.FORMAT_ARGB32, math.ceil(bw * scale), math.ceil(bh * scale))
+        image.set_device_scale(scale * k, scale * k)
+        context = cairo.Context(image)
+        scene.draw_swarm(context, bw / k, now, centre=centre, label=False)
+        scene._label(context, centre[0] - stage.label_shift(scene, now), centre[1], grains=True)
+        guide = stage.guide_image(scene, scale) or (None, k)
+        for image, x, y, size in ((image, bx, by, k), (guide[0], 0, 0, guide[1])):  # The guide may be wider.
+            if image is not None:
+                cr.save()
+                cr.translate(x, y)
+                cr.scale(size, size)
+                cr.set_source_surface(image, 0, 0)
+                cr.paint()
+                cr.restore()
+        stage.paint_hud(cr, scene, now, self._caption_dim())
+
+    def _pinned(self):
+        """The connected monitor the companion_screen setting names, from Hyprland's list, or None."""
+        return desk.companion_screen_monitor(_hypr_socket("j/monitors"), self.companion_screen) if self.companion_screen else None
 
     def _follow_focus(self):
         """Focus has stayed on another monitor. At rest Rook moves there. During a turn the swarm dissolves here and
@@ -11647,6 +12647,8 @@ class Overlay(Gtk.Application):
         old = self.monitor.get_connector() if self.monitor is not None else None
         if self._focus_name == old:
             return False
+        if (pin := self._pinned()) and self._focus_name != pin["name"]:
+            return False  # Rook lives on its companion screen: focus elsewhere never moves or regathers it.
         if self.scene.is_home(now, self._held()):
             self._place(f"at rest, {self._focus_why}")
             return False
@@ -11678,7 +12680,8 @@ class Overlay(Gtk.Application):
             self.game_focused = game
             if self.scene.is_home(time.monotonic(), self._held()):
                 self._place("the game's focus changed")
-            elif game and not self.in_game and self.scene.render is not None and self.scene.render_end is None:
+            elif (game and not self.in_game and self.scene.render is not None and self.scene.render_end is None
+                  and not self._pinned()):
                 # A scene that showed on the desktop follows the owner back into the game, where they are looking.
                 self._regather("a scene followed the game's focus")
         self._apply_state()
@@ -11727,6 +12730,8 @@ class Overlay(Gtk.Application):
             self.stage_on = msg["stage"]
             if not self.stage_on:
                 self._stage_fall_back("the stage setting is off")
+        if "companion_screen" in msg and (msg["companion_screen"] is None or isinstance(msg["companion_screen"], str)):
+            self._set_companion_screen(msg["companion_screen"] or None)
         if isinstance(msg.get("font"), str):
             self._set_font(msg["font"])
         if isinstance(msg.get("light_dust"), str):
@@ -11830,14 +12835,22 @@ class Overlay(Gtk.Application):
                 self._emit({"event": "rendered", "id": req_id, **self.scene.render_said(scene, form)})
             else:
                 self._emit({"event": "rendered", "id": req_id,
-                            **self.scene.render_commit(scene, form, time.monotonic())})
+                            **self._diagram_scene().render_commit(scene, form, time.monotonic())})
                 self._apply_state()
             return
         try:
-            answer = self.scene.render_command(spec, time.monotonic())
+            if self.companion_stage is not None:
+                answer = self.companion_stage.render(self.scene, spec, time.monotonic())
+            else:
+                answer = self.scene.render_command(spec, time.monotonic())
         except Exception as error:  # A diagram that could not be drawn; Rook goes on.
             answer = {"ok": False, "error": f"The diagram could not be drawn: {error!r}. Simplify it and try again."}
         self._emit({"event": "rendered", "id": req_id, **answer})
+
+    def _diagram_scene(self):
+        """The scene a diagram shows in: the companion stage's panel scene, whose grains come out of the presence, or the
+        presence itself."""
+        return self.companion_stage.open_panel(self.scene, time.monotonic()) if self.companion_stage is not None else self.scene
 
     def _drain_render(self, seq):
         """Run the queued step commands, unless a cancel came first."""
@@ -11854,7 +12867,7 @@ class Overlay(Gtk.Application):
         self._staged = None
         now = time.monotonic()
         try:
-            self.scene.render_commit(scene, form, now)
+            self._diagram_scene().render_commit(scene, form, now)
             self._apply_state()
         except Exception as error:
             self._drop_bad_scene("reveal", error, now)
@@ -12144,14 +13157,23 @@ class Overlay(Gtk.Application):
         bounds = self.bounds or (0, 0, 1920, 1080)
         centre = (self.left or 0) + WIDTH / 2
         anchor = (self.top or 0) + self.scene.lift + ORB_H
-        w, cap = _panel_rect(bounds, centre, anchor)[2], _panel_rect(bounds, centre, anchor)[4]
+        stage = self.companion_stage
+
+        def rect(natural=None, moved=None):
+            if stage is None:
+                return _panel_rect(bounds, centre, anchor, moved, natural)
+            # On the companion stage it sits in the panel, never over the presence (stage px from the stage's corner).
+            moved = None if moved is None else (moved[0] - self.left, moved[1] - self.top)
+            x, y, w, h, cap = stage.answer_rect(natural, moved)
+            return x + self.left, y + self.top, w, h, cap
+        w, cap = rect()[2], rect()[4]
         key = (self.answer, w)
         if self._answer_size is None or self._answer_size[0] != key:
             page = Page(self.answer)
             page.lay_out(self.answer_view.get_pango_context(), w - 2)
             self._answer_size = (key, page.height)
         content = int(min(self._answer_size[1], cap - TERM_HEAD_H - 2))
-        x, y, w, h, cap = _panel_rect(bounds, centre, anchor, self.panel_pos, TERM_HEAD_H + 2 + content)
+        x, y, w, h, cap = rect(TERM_HEAD_H + 2 + content, self.panel_pos)
         self.answer_scroll.set_min_content_height(-1)  # GTK wants min <= max at every step.
         self.answer_scroll.set_max_content_height(content)
         self.answer_scroll.set_min_content_height(content)
@@ -12244,6 +13266,10 @@ class Overlay(Gtk.Application):
 
     def _on_loop(self, x, y):
         w, h = LOOP_HIT
+        if getattr(self, "companion_stage", None) is not None:  # The loop at its size, where the stage has it.
+            cx, cy = self.companion_stage.centre(self.scene.last)
+            k = COMPANION_SCALE
+            return self.scene.home and abs(x - cx) <= w * k / 2 and abs(y - cy) <= h * k / 2
         cx = self._canvas_cx(self.area.get_width() or self._win_width)
         return self.scene.home and abs(x - cx) <= w / 2 and abs(y - self.scene.rest_pad) <= h / 2
 
@@ -12274,8 +13300,8 @@ class Overlay(Gtk.Application):
                 self.left, self._dispatch_cx = self.left - off, WIDTH / 2.0 + off
                 self.carry[1] = (self.left, self.top)
                 x0 = self.left
-        if self.in_game or self.left is None:
-            return
+        if self.in_game or self.left is None or getattr(self, "companion_stage", None) is not None:
+            return  # The companion stage stays where its monitor has it.
         now = _hypr_socket("j/cursorpos") if start else None
         if now:
             x, y = x0 + now["x"] - start["x"], y0 + now["y"] - start["y"]
@@ -12301,6 +13327,8 @@ class Overlay(Gtk.Application):
         if not moving:
             if self._on_loop(x, y) and self.answer:
                 self._toggle_answer()
+            elif self._on_stage_captions(x, y):
+                self._caption_clicked()
         elif self._away():
             self.return_at = time.monotonic() + RETURN_SECONDS
         else:
@@ -12360,6 +13388,15 @@ class Overlay(Gtk.Application):
 
     def _loop_pointer(self, x, y):
         self.scene.rest_hint = bool(self.answer) and self._on_loop(x, y)
+        if getattr(self, "companion_stage", None) is not None:  # READ MORE over the panel's captions.
+            self.scene.caption_hint = self._on_stage_captions(x, y)
+
+    def _on_stage_captions(self, x, y):
+        """True when (x, y) on the companion stage is on its captions, while they can open the answer."""
+        stage = getattr(self, "companion_stage", None)  # The send checks drive the drag with a stand-in window.
+        rect = stage.caption_rect(self.scene) if stage is not None else None
+        return (rect is not None and bool(self.details.strip()) and rect[0] <= x < rect[0] + rect[2]
+                and rect[1] <= y < rect[1] + rect[3])
 
     def _step_answer(self, dt):
         """Ease the panel open or closed, following the overlay's own fade. Nothing to do while it is closed."""
@@ -12376,7 +13413,7 @@ class Overlay(Gtk.Application):
     def _should_show(self, now):
         """Rook shows everywhere, at rest and in a turn, except at rest while dark. The media viewer shows while dark
         too: the owner asked for it."""
-        return not (self.dark and self.scene.view is None and self.scene.is_home(now, self._held()))
+        return not (self.dark and self._vs().view is None and self.scene.is_home(now, self._held()))
 
     def _show_permission(self, questions):
         while child := self.permission_fields.get_first_child():
@@ -12500,7 +13537,7 @@ class Overlay(Gtk.Application):
         screen. Hidden (dark mode, the game without WoW mode) or in a turn, the timer paces Rook as before."""
         if self.quitting:
             return None
-        if self.viewer_ready and self.viewer.get_visible() and self.scene.view is not None and self._dust_on_gpu():
+        if self.viewer_ready and self.viewer.get_visible() and self._vs().view is not None and self._dust_on_gpu():
             return self.viewer_area
         if (self.scene.view is None and self.win.get_visible() and self.opacity == 1.0 and self.flight is None
                 and self.reader_box is None and self._should_show(time.monotonic())):
@@ -12565,8 +13602,8 @@ class Overlay(Gtk.Application):
         dt = 1 / self._clock_fps() if clocked else self._tick_ms / 1000
         self._step_answer(dt)
         media = self.media
-        self.scene.view_video = media is not None and media.kind == "video" and media.playing
-        self.scene.dust_gl = self._dust_on_gpu()
+        self._vs().view_video = media is not None and media.kind == "video" and media.playing
+        self._vs().dust_gl = self._dust_on_gpu()
         # The main window's springs go to the chip only once GL is known to work here, so a failed start keeps Cairo,
         # and not while the reading surface draws the grains or while a flipbook pack (Nova) is active.
         flipbook_active = (self.scene.pack_kind == "flipbook" and self.scene.flipbook is not None
@@ -12581,6 +13618,12 @@ class Overlay(Gtk.Application):
                     raise
                 self._surface_down("following the grains failed", error)
         self.scene.view_still = self.scene.view_video and not self.scene.dust_gl
+        if self.view_scene is not None:  # Companion Screen mode's viewer, on the focused monitor.
+            vs = self.view_scene
+            vs.view_still = vs.view_video and not vs.dust_gl
+            vs.step(now)
+        if self.companion_stage is not None:
+            self._step_stage(now)
         try:
             self.scene.step(now, self._held())
         except Exception as error:
@@ -12683,6 +13726,8 @@ class Overlay(Gtk.Application):
 
     def _size_canvas(self, now):
         """A scene or active dispatch fan gets the width it needs without ever shifting the presence on screen."""
+        if getattr(self, "companion_stage", None) is not None:
+            return  # The window covers the companion stage, which has room for all of it (see _use_stage).
         if self.carry is not None or self.flight is not None:
             # Never resize or shift margins mid-drag or mid-flight; apply once the drag/flight completes.
             return
@@ -12822,7 +13867,18 @@ class Overlay(Gtk.Application):
         # While the viewer shows, the swarm is at its box, so the home spot takes no input; the viewer's window does.
         working = scene.state in ("thinking", "speaking") and not scene.home and scene.view is None
         loop = scene.home and (bool(self.answer) or not self.in_game) and scene.view is None
-        if (working or loop) and (area := origin(self.area)):
+        stage = self.companion_stage
+        if stage is not None and (area := origin(self.area)):
+            cx, cy = stage.centre(scene.last)
+            k = COMPANION_SCALE
+            if working:  # The working form and its label, at the presence's size.
+                rects.append((area[0] + cx - ORB * k / 2, area[1] + cy - ORB * k / 2, ORB * k, ORB_H * k))
+            elif loop:
+                rects.append((area[0] + cx - LOOP_HIT[0] * k / 2, area[1] + cy - LOOP_HIT[1] * k / 2,
+                              LOOP_HIT[0] * k, LOOP_HIT[1] * k))
+            if self.details.strip() and not self.answer_open and (caption := stage.caption_rect(scene)):
+                rects.append((area[0] + caption[0], area[1] + caption[1], caption[2], caption[3]))
+        elif (working or loop) and (area := origin(self.area)):
             x, y, w, _ = area
             cx_a = self._canvas_cx(w)
             if working:
@@ -12832,7 +13888,7 @@ class Overlay(Gtk.Application):
         if self.card.get_visible() and (card := origin(self.card)):
             fall = CARD_FALL if self._devs_card() else 0  # The room the dust falls through takes no pointer.
             rects.append((card[0], card[1] + fall, card[2], max(0, card[3] - fall)))
-        if (scene.captions and scene.caption_box and self.details.strip() and not self.answer_open
+        if (stage is None and scene.captions and scene.caption_box and self.details.strip() and not self.answer_open
                 and not self._viewer_drawing() and (captions := origin(self.caption_area))):
             bx, by, bw, bh = scene.caption_box
             rects.append((captions[0] + bx - 12, captions[1] + by - 8, bw + 24, bh + 40))
@@ -13662,6 +14718,308 @@ def _note(cr, text, x, y):
     PangoCairo.show_layout(cr, layout)
 
 
+def _check_companion_stage():
+    """The companion stage (CompanionStage), with no window: its size and the presence's scale; alone in the middle at
+    rest, listening, thinking and sending (the fan to both sides, whole on the stage); the pair centred as a unit for a
+    tool and for talking, with the presence at one x for both and through a run of tools, gaps and captions; narration
+    under the pair, apart from it; the middle again after COMPANION_HOLD of plain thinking, and at once for listening,
+    a send and the turn's end; a smooth turn mid-glide; diagrams and the answer panel wide as before; and nothing of it
+    once companion_screen is off."""
+    global CAPTION_LEFT, CAPTION_COLUMN
+    kept = CAPTION_LEFT, CAPTION_COLUMN
+    CAPTION_LEFT, CAPTION_COLUMN = True, _companion_column()
+    try:
+        st, sc = CompanionStage(), Scene(0.0)
+        sc.lift, sc.rest_pad = round(st.horizon()) - ORB // 2, round(st.horizon())
+        t = [0.0]
+        xs = []
+
+        def run(seconds, extra=False):
+            end = t[0] + seconds
+            pushed = 0.0
+            while t[0] < end - 1e-9:
+                t[0] += 1 / 60
+                st.step(sc, t[0], extra)
+                pushed = max(pushed, abs(sc.push[0]))
+                if st.panel_scene is not None:  # As Overlay._step_stage steps it.
+                    st.panel_scene.step(t[0])
+                sc.step(t[0])
+                xs.append(st.centre(t[0])[0])
+            return pushed
+
+        def x():
+            return st.centre(t[0])[0]
+
+        def apart(r1, r2):  # Two stage rects that do not overlap.
+            return (r1[0] + r1[2] <= r2[0] or r2[0] + r2[2] <= r1[0] or r1[1] + r1[3] <= r2[1]
+                    or r2[1] + r2[3] <= r1[1])
+
+        def words(r):  # The captions' own text, from their pointer area (12 px each side, 8 above, READ MORE below).
+            return r[0] + 12, r[1] + 8, r[2] - 24, r[3] - 40
+
+        def caption():
+            st.caption_image(sc, t[0], 1.0)
+            return st.caption_rect(sc)
+        long = "This sentence runs long on purpose, so that it fills both lines a caption page ever holds here."
+
+        # The stage is the owner's bar at scale 1; the presence draws at twice its size, in the middle, on the horizon.
+        assert (st.w, st.h) == COMPANION_STAGE == (1540, 720) and COMPANION_SCALE == 2.0
+        assert st.centre(0.0) == (770.0, 344.0) and st.box(0.0, 1.0) == ((470.0, 44.0, 600.0, 560.0), (150.0, 150.0))
+        px, py, pw, ph = st.panel()
+        assert (px, py, px + pw, py + ph) == (462, 36, 1504, 684), st.panel()
+        # The pair, centred as a unit: the presence's slot, the gap and the block, 912 px wide from x 314.
+        slot, gap, width = COMPANION_PAIR
+        pair_x, (bx, bw) = 314 + slot / 2, st.block()
+        assert (pair_x, bx, bw) == (434.0, 586.0, 640) and 314 + (slot + gap + width) / 2 == st.w / 2, (pair_x, bx)
+        assert abs(st.w / 2 + (COMPANION_LEFT - 0.5) * st.w * st.pair_side() - pair_x) < 1e-9
+        # Alone: at rest, listening and plain thinking, in the middle, with its own label.
+        sc.handle({"state": "ready"}, 0.0)
+        run(1.0)
+        assert x() == 770.0
+        sc.handle({"state": "listening"}, t[0])
+        run(1.0)
+        assert x() == 770.0 and sc.label == "LISTENING"
+        sc.handle({"state": "thinking"}, t[0])
+        assert run(1.0) == 0.0 and x() == 770.0 and st.title is None and sc.label == "THINKING"
+        # A tool: the pair. The presence glides to the pair's place, its grains feeling the push, and the tool's
+        # title, hairline and detail fill the block, centred on the horizon; the presence shows no label of its own.
+        sc.handle({"activity": "WebSearch"}, t[0])
+        pushed = run(COMPANION_GLIDE / 2)
+        assert pair_x < x() < 770.0 and pushed > 10, (x(), pushed)
+        run(COMPANION_GLIDE / 2 + 0.6)
+        assert x() == pair_x and sc.push == (0.0, 0.0) and st.mode == "pair", x()
+        assert st.title[:2] == ["SEARCHING THE WEB", ""] and sc.label == "", (st.title, sc.label)
+        title = st.title_rect()
+        assert title[0] == bx and abs(title[1] + title[3] / 2 - st.horizon()) < 0.5, title
+        for form in ("sphere", sc.form, "magnifier", "scan", "tesseract"):  # Every form keeps out of the block.
+            reach = max(max(sc._targets(form, t[0] + dt)[0]) for dt in (0.0, 0.5, 1.0)) * COMPANION_SCALE + pair_x
+            assert reach < bx, (form, reach)
+        # The widest tool title fits the block.
+        probe = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
+        widest = max(set(ACTIVITY_LABELS.values()), key=lambda text: sc._label_sprite(probe, text)[1])
+        if LETTERING:
+            kind = LETTERING["label"]
+            ink = _type_geometry(_cased(widest, "label"), _grown(kind["font"], COMPANION_TITLE),
+                                 kind["spacing"] * COMPANION_TITLE)[0]
+        else:
+            ink = _type_geometry(widest, _grown(LABEL_FONT, COMPANION_TITLE), LABEL_SPACING * COMPANION_TITLE)[0]
+        assert ink[2] <= bw, (widest, ink)
+        # A run of three tools with 1 s thinking gaps and narration coming and going: the presence never moves, and
+        # the title changes in place. Narration with a tool goes under the pair, centred under it and apart from it.
+        xs.clear()
+        for k, (tool, detail) in enumerate((("Read", "constellation.py"), ("Bash", "scripts/release-checks render"),
+                                            ("Edit", "overlay.py"))):
+            sc.handle({"state": "thinking", "activity": tool}, t[0])
+            sc.handle({"activity_detail": detail}, t[0])
+            if k == 1:
+                sc.handle({"caption": long, "seconds": 2.0}, t[0])
+            run(1.6)
+            assert st.title is not None and st.title[1] == detail and st.mode == "pair", (st.title, detail)
+            if k == 1:
+                cap, title = caption(), st.title_rect()
+                shown = [page for page, _ in sc.captions[-1].visible()]
+                assert len(shown) == 1 and len(shown[0].lines) == 2, [page.lines for page in shown]
+                assert apart(cap, title) and words(cap)[1] >= st.horizon() + slot / 2, (cap, title)
+                assert abs(words(cap)[0] + words(cap)[2] / 2 - st.w / 2) < 2, cap  # Centred under the pair.
+                assert words(cap)[1] + words(cap)[3] <= st.h - COMPANION_MARGIN, cap
+            sc.handle({"state": "thinking", "activity": ""}, t[0])
+            if k == 1:
+                sc.handle({"caption": ""}, t[0])
+            run(1.0)
+            assert st.title is not None and sc.label == "", ("the title left in a thinking gap", sc.label)
+        assert set(xs) == {pair_x}, (min(xs), max(xs))
+        # Talking: the captions fill the same block, and the presence stays exactly where it was.
+        xs.clear()
+        sc.handle({"state": "speaking", "caption": "Here is what changed.", "seconds": 1.5}, t[0])
+        run(1.0)
+        cap = caption()
+        assert set(xs) == {pair_x} and st.title is None and abs(words(cap)[0] - bx) < 1, (min(xs), max(xs), cap)
+        assert abs(words(cap)[1] + words(cap)[3] / 2 - st.horizon()) < 40, cap
+        assert min(x0 for s in sc.captions[-1].sentences if s.sprites for _, x0, _, _ in s.sprites) < 20  # Left.
+        # Out of talking into plain thinking: the pair holds COMPANION_HOLD s, then the presence goes to the middle.
+        sc.handle({"caption": ""}, t[0])
+        sc.handle({"state": "thinking"}, t[0])
+        run(1.2)  # The captions fade.
+        run(COMPANION_HOLD - 0.3)
+        assert x() == pair_x, x()
+        run(0.3 + COMPANION_GLIDE + 0.1)
+        assert x() == 770.0 and st.mode == "alone" and sc.label == "THINKING", x()
+        # Listening sends it to the middle at once.
+        sc.handle({"activity": "Grep"}, t[0])
+        run(COMPANION_GLIDE + 0.2)
+        assert x() == pair_x
+        sc.handle({"state": "listening"}, t[0])
+        run(0.1)
+        assert x() > pair_x and st.mode == "alone"
+        run(COMPANION_GLIDE)
+        assert x() == 770.0
+        # A glide that turns mid-way turns from where it is, at the speed it has.
+        turn = CompanionStage()
+        turn._glide_to(1.0, 0.0)
+        at, v = turn.side(0.3), turn._glide_at(0.3, 1)
+        turn._glide_to(0.0, 0.3)
+        assert abs(turn.side(0.3) - at) < 1e-9 and abs(turn._glide_at(0.3, 1) - v) < 1e-9 and 0 < at < 1
+        assert turn.side(0.3 + COMPANION_GLIDE) == 0.0
+
+        # A send to threads: alone in the middle at once, the fan open to both sides at the presence's size when its
+        # names fit there, every name whole and on the stage; long names make the presence smaller, not cut.
+        def fan_fits():
+            ds, k = sc.dispatch, st.zoom
+            assert st.fan(sc, t[0]) and ds._side_mode == "both" and x() == 770.0, (ds._side_mode, x())
+            for row in ds.rows:
+                room = ds._rooms[0 if row["side"] < 0 else 1]
+                width = ds._row_geometry(row, room)[0][2]
+                assert room + 0.5 >= ds._row_geometry(row, DISPATCH_MAX_W)[0][2], (row["name"], room)  # Uncut.
+                end = 770.0 + (row["ex"] + row["side"] * (DISPATCH_GAP + width)) * k
+                assert 0 <= end <= st.w, (row["name"], end, k)
+            assert st.box(t[0], 1.0, wide=True)[0] == (0.0, 0.0, 1540.0, 720.0)
+        sc.handle({"state": "thinking", "activity": "Read"}, t[0])
+        run(COMPANION_GLIDE + 0.2)
+        assert x() == pair_x
+        sc.handle({"activity": "t3_thread_send", "send": [{"id": "a", "name": "Rook build"},
+                                                          {"id": "b", "name": "Docs"}]}, t[0])
+        sc.handle({"caption": "Sending it to both threads now.", "seconds": 1.2}, t[0])
+        run(COMPANION_GLIDE + 0.2)
+        fan_fits()
+        cap = caption()  # Narration with Rook alone goes under it, centred.
+        assert words(cap)[1] >= st.horizon() + slot / 2 and abs(words(cap)[0] + words(cap)[2] / 2 - st.w / 2) < 2
+        assert st.zoom == COMPANION_SCALE and sc.label == "" and st.title is None
+        sc.handle({"send": []}, t[0])
+        sc.handle({"send": [{"id": "c", "name": "Companion screen polish: the narration and the send fan"},
+                            {"id": "d", "name": "Release notes for the companion screen and the viewer"},
+                            {"id": "e", "name": "Docs"}]}, t[0])
+        run(1.0)
+        fan_fits()
+        assert 1.0 <= st.zoom < COMPANION_SCALE, st.zoom
+        sc.handle({"send": []}, t[0])
+        run(1.5)
+        assert st.zoom == COMPANION_SCALE and not st.fan(sc, t[0])
+        # Wide, as before: Rook speaks with a diagram, the presence at the left, the diagram in its panel scene laid
+        # out for the room, whose grains start at the presence, and the captions under it.
+        sc.handle({"state": "speaking", "caption": "Here is how Rook runs.", "seconds": 1.5}, t[0])
+        run(COMPANION_GLIDE + 0.2)
+        assert x() == pair_x
+        answer = st.render(sc, {"diagram": {"title": "What Rook runs", "graph": "agent:rook* > threads:terminal, "
+                                            "timers:clock, mailbox:mail, phone, work list:file"}}, t[0])
+        ps = st.panel_scene
+        assert answer["ok"] and ps is not None and ps.render is not None, answer
+        rx, ry, rw, rh = st.room()
+        size = ps.render_form["size"]
+        assert size[0] <= rw and size[1] <= rh and rx >= px and ry + rh <= st.caption_top(True) + 61, (size, st.room())
+        qx, qy = st.panel_centre()
+        mean = sum(ps.x[:GRAINS]) / GRAINS + qx
+        assert abs(mean - x()) < 40, mean  # Out of the presence, not out of thin air.
+        for k in range(1, 7):
+            assert st.render(sc, {"step": k}, t[0] + 0.1 * k)["ok"]
+        run(3.0)
+        assert x() == 308.0 and st.mode == "wide" and apart(caption(), st.room()) and st.title is None
+        assert st.panel_rect(t[0]) == st.room()  # A settled diagram draws in its room alone.
+        # A diagram, captions and a tool: the tool's label shows under the presence, never in the panel, and ends
+        # before it.
+        sc.handle({"state": "thinking", "activity": "recall"}, t[0])  # CHECKING THE NOTEBOOK, the widest label.
+        sc.handle({"caption": long, "seconds": 2.0}, t[0])
+        run(1.0)
+        assert st.title is None and sc.label == "CHECKING THE NOTEBOOK" and not sc.companion_hud, sc.label
+        assert x() == 308.0 and apart(caption(), st.room())
+        half = (sc._label_sprite(probe, sc.label)[1] - 28) / 2
+        assert 308.0 + (half - st.label_shift(sc, t[0])) * COMPANION_SCALE <= px - 11.9, sc.label
+        # The turn ends while the diagram holds: the presence stays at the left until it clears, then goes home at once.
+        sc.handle({"caption": ""}, t[0])
+        sc.handle({"state": "ready"}, t[0])
+        run(3.0)
+        assert x() == 308.0 and st.panel_scene is ps
+        assert st.render(sc, {"clear": True}, t[0])["ok"]
+        run(RENDER_FADE + 0.2)
+        assert st.panel_end is not None and st.panel_alpha(t[0]) > 0.9  # Its grains go home into the presence.
+        run(COMPANION_GLIDE + COMPANION_HOME)
+        assert st.panel_scene is None and x() == 770.0 and sc.push == (0.0, 0.0)
+        # The answer panel: wide as before, in the panel and never over the presence. (Media opens on the focused
+        # monitor: see the viewer's own checks.)
+        x0, y0, w0, h0, cap = st.answer_rect(5000)
+        assert (x0, y0, w0, h0) == (px + (pw - TERM_W) // 2, py + TERM_MARGIN, TERM_W, ph - 2 * TERM_MARGIN)
+        x0, y0, w0, h0, cap = st.answer_rect(200)
+        assert abs(y0 + h0 / 2 - st.horizon()) <= 1 and h0 == 200
+        run(0.2, extra=True)
+        run(COMPANION_GLIDE, extra=True)
+        assert x() == 308.0 and st.mode == "wide"
+        run(COMPANION_GLIDE + 0.1)  # Closed at rest: home at once.
+        assert x() == 770.0
+        # No caption is ever cut off: in every place and at every length, a long word, a path and a link included,
+        # each page's ink stays inside its own image and on the stage, inside its margin at the right. The column runs
+        # from the pair's block to that margin (the owner saw captions cut off with room to spare).
+        assert CAPTION_COLUMN == math.floor((st.w - COMPANION_MARGIN - bx) / COMPANION_CAPTION) == 540
+
+        def ink(image):
+            image.flush()
+            stride, data, rows = image.get_stride(), image.get_data(), []
+            for y in range(image.get_height()):
+                lit = [i for i, a in enumerate(data[y * stride + 3:y * stride + image.get_width() * 4:4]) if a > 8]
+                if lit:
+                    rows.append((lit[0], y, lit[-1]))
+            return (min(r[0] for r in rows), rows[0][1], max(r[2] for r in rows), rows[-1][1]) if rows else None
+        texts = ("The checks pass.",
+                 "The checks pass on the second try, and the three warnings from the render are gone now, so the "
+                 "branch is ready for you to look at whenever you like, and the clip is saved beside the stills.",
+                 "It is in Supercalifragilisticexpialidociousnessesfulnesseswithoutendingeveragainandagain now.",
+                 "Next I'll run scripts/release-checks with overlay-placement and rook-speech on desktop/overlay.py.",
+                 "Open https://github.com/example-owner/example-repository/pull/12345/files#diff-overlay to see it.")
+        for text in texts:
+            for place in ("pair", "title", "alone", "wide", "diagram"):
+                st2, sc2 = CompanionStage(), Scene(0.0)
+                sc2.handle({"state": "speaking", "caption": text, "seconds": 60.0}, 0.0)
+                st2.mode = {"title": "pair", "diagram": "wide"}.get(place, place)
+                if place == "title":
+                    st2.title = ["READING", "overlay.py", 0.0]
+                if place == "diagram":
+                    st2.panel_scene = Scene(0.0)
+                c = sc2.captions[0]
+                c.fade_at = math.inf
+                for page in c.sentences:
+                    c.clock = page.first + 30.0  # Every word of this page in, and only this page on screen.
+                    for other in c.sentences:
+                        other.fade_at = math.inf if other is page else -math.inf
+                    image, x0, y0 = st2.caption_image(sc2, 0.0, 1.0)
+                    box = ink(image)
+                    assert box and box[0] > 0 and box[1] > 0, (text, place, box)
+                    assert box[2] < image.get_width() - 1 and box[3] < image.get_height() - 1, (text, place, box)
+                    assert x0 + box[0] >= COMPANION_MARGIN - 1 and x0 + box[2] <= st2.w - COMPANION_MARGIN + 12, (
+                        text, place, x0 + box[2])  # 12 px: the halo's soft edge past the margin.
+                    assert y0 + box[3] <= st2.h, (text, place, y0 + box[3])
+                    assert len(page.lines) <= 2, (text, place, len(page.lines))
+                    # Every line of a page sits where its whole line belongs: centred under the pair or Rook alone,
+                    # at the column's left in the block and the wide panel; its words come in at those places, so a
+                    # line half spoken shows only its first words, never moved.
+                    tops = sorted({y for _, _, y, _ in page.sprites})
+                    assert len(tops) == len(page.spans), (text, place, tops, page.spans)
+                    for top, (left, right) in zip(tops, page.spans):
+                        first = min(x + 14 for _, x, y, _ in page.sprites if y == top)  # Less the sprite's pad.
+                        assert abs(first - left) < 0.01, (text, place, first, left)  # Words at the line's places.
+                        if place in ("title", "alone"):
+                            assert abs((left + right) / 2 - CAPTION_COLUMN / 2) * COMPANION_CAPTION <= 1.0, (
+                                text, place, left, right)
+                        else:
+                            assert abs(left) * COMPANION_CAPTION <= 1.0, (text, place, left)
+                    if len(page.lines) == 2:  # Line one is full: line two's first word would not have fit on it.
+                        size = page.scale
+                        tops = sorted({y for _, _, y, _ in page.sprites})
+                        one = [(x, sp.get_width() / size) for sp, x, y, _ in page.sprites if y == tops[0]]
+                        two = [sp.get_width() / size for sp, _, y, _ in page.sprites if y != tops[0]]
+                        right = max(x + w - 14 for x, w in one)
+                        assert right + 4 + (two[0] - 28) > CAPTION_COLUMN, (text, place, right, two[0] - 28)
+        # A smaller monitor shrinks the stage to fit, and the layout follows it.
+        small = CompanionStage((924, 432))
+        assert small.panel()[0] == round(0.3 * 924) and small.centre(0.0) == (462.0, 200.0)
+    finally:
+        CAPTION_LEFT, CAPTION_COLUMN = kept
+    # Off the companion stage nothing of it runs: no push, no panel scene, no room, centred captions in CAPTION_W.
+    plain = Scene(0.0)
+    assert plain.push == (0.0, 0.0) and plain.companion_home is None and plain.diagram_room is None
+    assert not plain.companion_hud and not CAPTION_LEFT and CAPTION_COLUMN is None and _caption_w() == CAPTION_W
+    print("companion stage (1540 x 720, 2x presence; alone at rest, listening, thinking and sending, the fan to both "
+          "sides; the pair for tools and talking at one place, through tool runs; narration under the pair; the "
+          "hold; smooth turns; wide for a diagram and the answer): ok")
+
+
 def _check_placement():
     """Characterisation check of Hyprland placement, focus following, and start-order behaviour.
 
@@ -13835,6 +15193,55 @@ def _check_placement():
                 530, 0, 195, 900.0, 125, (100.0, 80.0, 1.0), (100.0, 48.0, 1600.0, 900.0)
             ), f"game window placement: {got_game}"
 
+            # 5b. companion_screen: the stage on the monitor named by connector or by description, whatever has focus.
+            def staged(got):  # The bounds to 1/1000 px, since a fractional scale leaves a hair over whole px.
+                return got[0] and got[0].get_connector(), got[1:6], got[6], tuple(round(v, 3) for v in got[7])
+            m_desk = {"id": 0, "name": "DP-1", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0,
+                      "focused": True, "reserved": [0, 0, 0, 0], "description": "Example Desk 27"}
+            m_own = {"id": 3, "name": "DP-2", "x": 7120, "y": 0, "width": 1540, "height": 720, "scale": 1.0,
+                     "focused": False, "reserved": [0, 0, 0, 0], "description": "Graphica Computer 12.3FHD"}
+            hypr_state["monitors"], hypr_state["clients"] = [m_desk, m_own], []
+            write_state()
+            disp_own = _FakeDisplay(["DP-1", "DP-2"])
+            # The bar display at scale 1: the window covers the 1540 by 720 stage from its corner, and the loop rests
+            # where Rook works, on the stage's horizon (CompanionStage.horizon, 344), so it never rises or falls.
+            on_bar = ("DP-2", (0, 0, 344 - ORB // 2, 720, 344), None, (0.0, 0.0, 1540.0, 720.0))
+            for pin in ("DP-2", "dp-2", "graphica", "  GRAPHICA computer "):
+                assert staged(_placement(disp_own, pin=pin)) == on_bar, (pin, _placement(disp_own, pin=pin))
+            # At its old scale of 5/3 (a hair over) the bar is 924 by 432 logical px: the stage shrinks to fit it all.
+            m_own["scale"] = 1.6666667
+            write_state()
+            got_small = staged(_placement(disp_own, pin="DP-2"))
+            assert (*got_small[1][:3], round(got_small[1][3]), got_small[1][4]) == (0, 0, 200 - ORB // 2, 432, 200) \
+                and got_small[3][2] > 923.99, got_small
+            m_own["scale"] = 1.0
+            write_state()
+            # No such monitor, or off: the focused monitor as before.
+            for pin in ("HDMI-A-9", "off", None, ""):
+                assert _placement(disp_own, pin=pin)[0].get_connector() == "DP-1", pin
+                assert _placement(disp_own, pin=pin)[1:] == got[1:], (pin, _placement(disp_own, pin=pin))
+            # On a bigger monitor the same stage floats in its middle, the window at its corner.
+            assert staged(_placement(disp_own, pin="desk 27")) == (
+                "DP-1", (190, 180, 344 - ORB // 2, 720, 344), None, (190.0, 180.0, 1540.0, 720.0)), _placement(
+                disp_own, pin="desk 27")
+            # A monitor smaller than the stage gets a stage as large as it is.
+            hypr_state["monitors"] = [{**m_desk, "width": 800, "height": 400}]
+            write_state()
+            assert staged(_placement(_FakeDisplay(["DP-1"]), pin="DP-1")) == (
+                "DP-1", (0, 0, 184 - ORB // 2, 400, 184), None, (0.0, 0.0, 800.0, 400.0)), _placement(
+                _FakeDisplay(["DP-1"]), pin="DP-1")
+            # The companion screen wins over WoW's game window; with it unplugged, WoW places Rook in the game as before.
+            hypr_state["monitors"] = [m_game_mon, {**m_own, "id": 4, "name": "DP-3"}]
+            hypr_state["clients"] = [wow_client]
+            write_state()
+            disp_game = _FakeDisplay(["DP-2", "DP-3"])
+            assert staged(_placement(disp_game, game=True, pin="graphica")) == ("DP-3",) + on_bar[1:]
+            assert _placement(disp_game, game=True, pin="HDMI-A-9")[1:] == got_game[1:]
+            hypr_state["monitors"] = [m_game_mon]
+            write_state()
+            assert _placement(_FakeDisplay(["DP-2"]), game=True, pin="graphica")[1:] == got_game[1:]
+            hypr_state["clients"] = []
+
             # 6 & 7. Follow-the-focused-monitor rule + start-order behaviour (before vs after late sockets).
             # Uses a stubbed Overlay instance and fake GLib/LayerShell hooks: opens no window.
             timers, sec_timers, fd_watches, layer_calls, removed_timers = [], [], [], [], []
@@ -13888,6 +15295,7 @@ def _check_placement():
                 ov._focus_name = None
                 ov._focus_why = ""
                 ov._focus_move = None
+                ov.companion_screen = None
                 ov._region_key = None
                 ov._surface = object()
                 ov.quitting = False
@@ -13914,7 +15322,13 @@ def _check_placement():
                     set_visible=lambda v: vis.__setitem__(0, v),
                     set_opacity=lambda v: None,
                 )
-                ov.area = types.SimpleNamespace(set_content_height=lambda h: None)
+                ov.companion_stage, ov._hud, ov._panel_gl, ov._win_width = None, {}, None, WIDTH
+                ov.view_scene = ov.view_place = None
+                ov._stage_widgets = lambda stage: None
+                ov.widths, ov.captions_shown = [], [True]
+                ov.column = types.SimpleNamespace(set_size_request=lambda w, _h: ov.widths.append(w))
+                ov.area = types.SimpleNamespace(set_content_height=lambda h: None, set_content_width=lambda w: None)
+                ov.caption_area = types.SimpleNamespace(set_visible=lambda v: ov.captions_shown.__setitem__(0, v))
                 return ov
 
             saved_glib = (GLib.timeout_add, GLib.timeout_add_seconds, GLib.source_remove, GLib.unix_fd_add_full)
@@ -14088,6 +15502,59 @@ def _check_placement():
                     assert ov._focus_name == "DP-1" and timers[-1][1] == FOLLOW_REST_MS, timers[-1]
                     assert ov._follow_focus() is False
                     assert ov.monitor.get_connector() == "DP-1"
+                    # companion_screen: Rook moves to the pinned DP-2 at once, and focus on DP-1 never moves it, at rest
+                    # or in a turn, so the swarm never dissolves and regathers there.
+                    m_d2["description"] = "Graphica Computer 12.3FHD"
+                    write_state()
+                    ov._set_companion_screen("graphica")
+                    assert ov.companion_screen == "graphica" and ov.monitor.get_connector() == "DP-2"
+                    # The window covers the stage, floating in the 2560 x 1440 monitor's middle, and the captions
+                    # move into its panel as a left-aligned column.
+                    assert (ov.companion_stage.w, ov.companion_stage.h, ov.left, ov.top) == (1540, 720, 510, 360), (
+                        ov.companion_stage and (ov.companion_stage.w, ov.companion_stage.h), ov.left, ov.top)
+                    assert ov.widths[-1] == 1540 and not ov.captions_shown[0] and CAPTION_LEFT and ov.scene.companion_hud
+                    timers.clear()
+                    assert ov._check_focus() is True and ov._focus_move is None and not timers, timers
+                    # Dark, a turn's end while Hyprland lists no monitor, the wake, then the answer: Rook stays on its
+                    # stage, at its place and at COMPANION_SCALE, through all of it.
+                    ov.dark = ov.scene.dark = True
+                    hypr_state["_fail"] = True
+                    write_state()
+                    ov._place("a turn ended")
+                    hypr_state["_fail"] = False
+                    write_state()
+                    ov.dark = ov.scene.dark = False
+                    ov.scene.handle({"state": "speaking"}, 1.0)
+                    ov.companion_stage.step(ov.scene, 1.0)
+                    assert (ov.monitor.get_connector(), ov.left, ov.top, ov.companion_stage.w, ov.companion_stage.zoom,
+                            ov.companion_stage.mode) == ("DP-2", 510, 360, 1540, COMPANION_SCALE, "pair"), (
+                        ov.monitor, ov.left, ov.top, ov.companion_stage and ov.companion_stage.zoom)
+                    ov.scene.handle({"state": "thinking"}, 1.0)
+                    scattered.clear()
+                    ov._follow("DP-1", "Hyprland reported focus there")
+                    assert ov._follow_focus() is False and ov.monitor.get_connector() == "DP-2" and not scattered
+                    # Media goes to the focused monitor, placed there as overlay mode places Rook, while Rook stays.
+                    mon, centre, bounds, _ = ov._focused_place()
+                    assert mon.get_connector() == "DP-1" and bounds == (0.0, 0.0, 1920.0, 1080.0), (mon, bounds)
+                    assert centre[0] == 590 + WIDTH / 2 and ov.monitor.get_connector() == "DP-2", centre
+                    ov.scene = Scene(0.0)
+                    # Unplugged: the monitor-change path places Rook on the focused monitor, and focus moves it again.
+                    hypr_state["monitors"] = [m_d1]
+                    write_state()
+                    ov._replace("the monitors changed")
+                    assert ov.monitor.get_connector() == "DP-1"
+                    # Plugged back in: the once-a-second check brings Rook back to it.
+                    hypr_state["monitors"] = [m_d1, m_d2]
+                    write_state()
+                    timers.clear()
+                    assert ov._check_focus() is True and ov._focus_name == "DP-2", ov._focus_name
+                    assert ov._follow_focus() is False and ov.monitor.get_connector() == "DP-2"
+                    # Off: Rook follows the focused monitor again at once.
+                    ov._set_companion_screen(None)
+                    assert ov.companion_screen is None and ov.monitor.get_connector() == "DP-1"
+                    # Off: the window, the captions and the presence are as they were before the stage.
+                    assert ov.companion_stage is None and ov.widths[-1] == WIDTH and ov.captions_shown[0]
+                    assert not CAPTION_LEFT and not ov.scene.companion_hud and ov.scene.diagram_room is None
                     # _monitors_changed coalesces bursts into one 300ms timer calling _monitors_settled -> _replace.
                     timers.clear()
                     ov._monitors_changed()
@@ -14121,6 +15588,7 @@ def _check_placement():
                 else:
                     os.environ[k] = v
     print("placement and focus following (monitors, fractional scale, reserved, follow, start order): ok")
+    _check_companion_stage()
 
 
 def _check_render():
@@ -15234,6 +16702,25 @@ def _check_render():
         REST_LOOK = saved
     print(f"resting looks ({', '.join(n for n in REST_LOOKS if n != 'today')}: brightness only, "
           "flecks, glare, fall back, wake): ok")
+    # The companion stage's glide in the engine: the grains feel the push, so the presence trails a little as one body,
+    # and catches up once the glide ends; with no glide the springs run exactly as before.
+    sc, st = Scene(0.0), CompanionStage()
+    for msg, at in (({"state": "ready"}, 0.0), ({"state": "thinking"}, 1.0)):
+        sc.handle(msg, at)
+    t, lags = 0.0, []
+    while t < 4.0:
+        t += 1 / 60
+        if 2.0 <= t < 2.0 + 1 / 60:
+            sc.handle({"activity": "Grep", "caption": "Looking for it now.", "seconds": 3.0}, t)  # Captions: left.
+        st.step(sc, t)
+        sc.step(t)
+        if t > 2.0:  # How far the grains are from their places, on average across the glide: the trail.
+            tx = sc._targets(sc.form, t)[0]
+            lags.append((t, sum(x - g for x, g in zip(sc.x, tx)) / GRAINS))
+    during = max(abs(v) for at, v in lags if at < 2.0 + COMPANION_GLIDE)
+    after = max(abs(v) for at, v in lags if at > 2.0 + COMPANION_GLIDE + 1.0)
+    assert 2.0 < during < 60.0 and after < 0.5, (during, after)
+    _check_companion_stage()
     print("render scenes in the engine: ok")
 
 

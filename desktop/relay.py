@@ -12,6 +12,14 @@ relay.py handoff --again KEY
 relay.py device pair        Print a one-use code that pairs a phone with Rook. It lasts ten minutes.
 relay.py device list        List the paired devices.
 relay.py device revoke NAME Unpair a device by its name or id. Its open stream closes at once.
+relay.py surface type|note TEXT|-
+                            Hand text to the surface of the device in use (docs/thin-clients.md): the device whose
+                            request runs now. type types one approved line into its focused window, and only after
+                            ⟦owner⟧ said yes to that exact text. note hands an app there a one-line note.
+                            Only Rook's own agent may run it. Prints Rook's answer as one JSON line: ok, status,
+                            device and error.
+relay.py surface window     Print the focused window on the device in use as one JSON line: ok, device, window
+                            (app, title, width and height, or null) and error. Only Rook's own agent may run it.
 relay.py tell [--urgent] [TEXT|-]
                             Give the running Rook a message through its inbox socket. Any thread may use it.
                             With --urgent, Rook pauses playing video instead of waiting for playback to stop.
@@ -23,6 +31,10 @@ relay.py voices             List the voices Rook can speak with.
 relay.py fonts              List the fonts Rook can show its text in.
 relay.py dusts              List the looks of the dust that Rook's light theme draws.
 relay.py themes             List the presence theme packs installed under themes/ and ~/.config/rook/themes/.
+relay.py screens            List the connected monitors, for Companion Screen mode. "set companion_screen DP-2" makes
+                            that monitor Rook's companion screen: Rook lives on a centred stage there alone, and media
+                            opens on the focused monitor. Name it or use words of its description; "off" is overlay
+                            mode, which follows focus.
 relay.py forge <new|bake|list> ...
                             Create, bake, or list Rook's own shader icons and theme packs in ~/.config/rook/themes/.
 relay.py set KEY VALUE [--say TEXT]
@@ -72,12 +84,13 @@ relay.py herdr send AGENT [--machine NAME] TEXT|-
                             outcome is unknown is recorded and never sent again.
 relay.py herdr configure AGENT [--machine NAME] [--model MODEL] [--effort LEVEL]
                             Change the model or reasoning effort of an idle Codex session and verify the result.
-relay.py herdr start FOLDER --kind KIND [--model MODEL] [--effort LEVEL] [--name NAME] [--machine NAME] TEXT|-
-                            Start a KIND agent (claude, codex, pi and others) without focus, in a new tab of the Herdr
-                            workspace that holds FOLDER, else in a new workspace. Send it TEXT through the same guard,
-                            and watch it. --model and --effort go through the agent's own flags; only claude and codex
-                            take an effort. With --machine, FOLDER must be absolute or start with ~/, and it is not
-                            expanded here.
+relay.py herdr start FOLDER --kind KIND|--role ROLE [--model MODEL] [--effort LEVEL] [--name NAME] [--machine NAME] TEXT|-
+                            Start a KIND agent (claude, codex, agy, pi and others) without focus, in a new tab of the
+                            Herdr workspace that holds FOLDER, else in a new workspace. Send it TEXT through the same
+                            guard, and watch it. --model and --effort go through the agent's own flags; only claude,
+                            codex and agy take an effort. --role ROLE|FAMILY[:EFFORT] fills the kind, model and effort
+                            from relay.py models pick. With --machine, FOLDER must be absolute or start with ~/, and it
+                            is not expanded here.
 relay.py herdr install [--dry-run]
                             Install Herdr for this user with its official installer, then check that it runs.
 relay.py pi sessions [--limit N]
@@ -116,10 +129,12 @@ relay.py mailbox focus status|clear
                             Show or clear the active focus lock.
 relay.py mailbox sync       Refresh mailbox items from live T3 and GitHub sources on demand.
 relay.py work add WISH --project NAME [--machine NAME] [--thread ID] [--title TITLE] [--done LINE] [--brief TEXT|-]
+                     [--role ROLE|FAMILY[:EFFORT]]
                             Add one of ⟦owner⟧'s wishes to Rook's work list, just before its send. WISH is a short
                             quote of ⟦his⟧ words. The entry is a draft, and keeps the brief, until the send works:
                             the watcher marks it sent when the send names the thread, or a new thread with the
-                            same title. Prints the entry's number. A thread's own add needs no --thread.
+                            same title. Prints the entry's number. A thread's own add needs no --thread. --role
+                            also prints the model to launch with, as relay.py models pick does.
 relay.py work update [ID] [--state STATE] [--waits TEXT] [--news TEXT] [--link URL] [--commit HASH] [--try TEXT]
                          [--thread ID] [--title TITLE] [--thread-link TEXT] [--done LINE]
                             Change an entry. States: drafted, sent, running, waiting (on ⟦owner⟧, or on --waits),
@@ -136,6 +151,21 @@ relay.py work drop ID [REASON]
 relay.py project new NAME [--machine NAME] [--path PATH] [--git]
                             Make a project folder on a machine, optionally a git repository, and add it to
                             T3 Code there. Prints "created <machine> <project-id> <path>".
+relay.py models             List each role's model on the providers installed here, and the cost notes.
+relay.py models pick ROLE|FAMILY[:EFFORT] [--for t3|herdr]
+                            Print the model for a role, such as checker, or a family, such as sol:xhigh: T3's
+                            modelSelection, the t3 flags, the Herdr flags, and the next model if a launch fails.
+relay.py models brief       Print the model routing block that a new starter thread's brief carries.
+relay.py models set ROLE "FAMILY:EFFORT,..."
+                            Save a role's models, in order, in ~/.config/rook/models.toml. Only that line changes,
+                            and nothing is written unless the file reads back as expected.
+relay.py starter list       List the starter threads: Rook's own in templates/starters, and any in
+                            ~/.config/rook/starters, which win.
+relay.py starter new ID --project FOLDER [--orchestrator t3|herdr] [--dry-run]
+                            Start a standing starter thread, such as lead, architect or designer, in FOLDER, on the
+                            model its role picks, with its brief and the model routing block. A starter that exists
+                            already, by its T3 title or Herdr name, is not started again. The home folder, the projects
+                            folder, and any folder that holds either are refused. Prints the thread id.
 relay.py ask [--no-image] [--test] TEXT|-
                             Give Rook a typed request, exactly as if ⟦owner⟧ had said it, and print Rook's
                             spoken answer. It has the same power as speaking to Rook, so only ⟦owner⟧'s user
@@ -205,8 +235,12 @@ relay.py dark on [--for DURATION | --until TIME]
                             Turn Rook dark: no swarm at rest, no screenshots, and every message held until dark
                             ends. Without an end, dark lasts until relay.py dark off. On again while dark replaces
                             the end. ⟦Owner⟧'s questions and ⟦his⟧ timers still get answers.
-relay.py dark off           End dark now: the swarm comes back, and the held messages follow in one turn.
-relay.py dark status        Say whether Rook is dark, since when, and until when.
+relay.py dark hold [--for DURATION | --until TIME]
+                            Hold updates: every message is held as while dark, but the swarm, the screenshots and
+                            the game watcher stay. Hold while dark, or dark while holding, switches to it.
+relay.py dark off           End dark or the hold now. Run by Rook's own turn, it prints the brief of the held
+                            messages, for that turn to tell. Otherwise they follow in one turn.
+relay.py dark status        Say whether Rook is dark or holds updates, since when, and until when.
 relay.py show FILE [--title TITLE] [--machine NAME] [--note TEXT]
                             Show ⟦owner⟧ a picture or a video in Rook's media viewer. With --machine, Rook first
                             copies the file from that machine into its runtime folder. Rook's own Claude, and a
@@ -253,7 +287,7 @@ from settings import (
     font_in_force, fonts, light_dust_in_force, light_dusts, listen_after_in_force, match_voice,
     medium_voice, medium_voice_url, points_to_engine, read_settings, recording_minutes_in_force,
     smart_turn_in_force, smart_turn_threshold_in_force, speak_thoughts_in_force, stage_in_force,
-    theme_pack_in_force, theme_packs,
+    companion_screen_in_force, theme_pack_in_force, theme_packs,
     valid, valid_medium_voice_url, voice_python, voices, write_settings,
 )
 import update_check
@@ -367,8 +401,31 @@ def leave(message=None):
     sys.exit(settings.render(message) if isinstance(message, str) else message)
 
 
+def companion_screen_said(value):
+    """For companion_screen: the connected monitor value names (None when off or none matches), and a sentence that says
+    no such monitor is connected now and lists the connected ones ("" when off or one matches)."""
+    if value == "off":
+        return None, ""
+    monitors = desk.hyprland_json("monitors")
+    if mon := desk.companion_screen_monitor(monitors, value):
+        return mon, ""
+    listed = "; ".join(f"{m.get('name')} ({m.get('description') or 'no description'})"
+                       for m in (monitors if isinstance(monitors, list) else []) if isinstance(m, dict))
+    return None, (f" No monitor that matches {value!r} is connected now, so Rook follows the focused monitor until one "
+                  "is. " + (f"Connected monitors: {listed}." if listed else "Rook could not ask Hyprland for its monitors."))
+
+
 def settings_command(argv):
     command, args = argv[0], argv[1:]
+    if command == "screens":
+        monitors = desk.hyprland_json("monitors")
+        if not isinstance(monitors, list) or not monitors:
+            leave("Rook could not ask Hyprland for its monitors, so it cannot list them.")
+        pinned = desk.companion_screen_monitor(monitors, companion_screen_in_force(read_settings()[0])[0])
+        for mon in monitors:
+            mark = " (companion screen)" if mon is pinned else ""
+            utter(f"{mon.get('name')}{mark}: {mon.get('description') or 'no description'}")
+        return
     if command == "voices":
         catalogue, error = voices()
         if error:
@@ -436,6 +493,7 @@ def settings_command(argv):
             values["theme"] = {"value": theme_pack, "source": source}
             stage, source = stage_in_force(saved_file)
             values["stage"] = {"value": stage, "source": source}
+            values["companion_screen"] = dict(zip(("value", "source"), companion_screen_in_force(saved_file)))
             listen, source = listen_after_in_force(saved_file)
             values["listen_after"] = {"value": listen, "source": source}
             st_mode, source = smart_turn_in_force(saved_file)
@@ -741,6 +799,7 @@ def settings_command(argv):
                       "smart_turn_threshold": smart_turn_threshold_in_force(saved)[0],
                       "speak_thoughts": speak_thoughts_in_force(saved)[0],
                       "stage": stage_in_force(saved)[0],
+                      "companion_screen": companion_screen_in_force(saved)[0],
                       "recording_minutes": recording_minutes_in_force(saved)[0]})
     from_previous = value.lower() == "previous"
     if from_previous:
@@ -811,6 +870,11 @@ def settings_command(argv):
         value = value.lower()
         if value not in STAGES:
             leave("The desktop stage is shelved, so stage stays off. Rook draws diagrams with its own particles.")
+    elif key == "companion_screen":
+        value = valid({key: value}).get(key)
+        if value is None:
+            leave("companion_screen takes off, or a monitor's name or words of its description. "
+                  "relay.py screens lists them.")
     elif key == "listen_after":
         value = value.lower()
         if value not in LISTEN_AFTERS:
@@ -859,6 +923,9 @@ def settings_command(argv):
         previous = {**previous, key: in_force[key]}
     left = save_checked({**saved, key: value}, previous, updated={key})
     left_note = f" (left alone: {', '.join(left)})" if left else ""
+    screen, screen_note = companion_screen_said(value) if key == "companion_screen" else (None, "")
+    if key == "companion_screen" and (running is None or key not in running["settings"]):
+        left_note = screen_note + left_note
     if key == "orchestrator":  # Rook's prompt reads it at its next start, where the herdr plugin is on. Nothing to apply now.
         utter(f"Saved orchestrator = {shown}. Rook uses it from its next start.{left_note}")
         return
@@ -903,6 +970,15 @@ def settings_command(argv):
     if key == "stage":
         where = "the stage, beside the presence" if applied.get("stage") == "on" else "the overlay"
         utter(f"Diagrams and the answer panel now show in {where}, starting from the next one.{left_note}")
+        return
+    if key == "companion_screen":
+        if applied.get("companion_screen") == "off":
+            utter(f"Rook is back in overlay mode and follows the focused monitor.{left_note}")
+        elif screen:
+            utter(f"Rook now lives on {screen.get('name')} ({screen.get('description') or 'no description'}) as "
+                  f"your companion screen, whatever has focus. Media opens on the focused monitor.{left_note}")
+        else:
+            utter(f"Saved companion_screen = {shown}.{screen_note}{left_note}")
         return
     if key == "listen_after":
         utter(f"Listen after speaking is now {applied.get('listen_after')}, starting from the next answer.{left_note}")
@@ -1232,6 +1308,44 @@ def check_settings():
         assert "stage: off (default)" in run_cli("get", "stage").stdout
         settings_path.write_text(json.dumps(kept))
 
+        # companion_screen: off by default; a monitor by its connector or by words of its description, checked by type
+        # alone; a monitor that is not connected is saved, with the connected ones listed. A fake hyprctl answers.
+        assert valid({"companion_screen": "  DP-2 "}) == {"companion_screen": "DP-2"} and valid({"companion_screen": "OFF"}) == {
+            "companion_screen": "off"} and valid({"companion_screen": "Graphica\n Computer"}) == {"companion_screen": "Graphica Computer"}
+        assert all(valid({"companion_screen": bad}) == {} for bad in ("", "  ", None, 2, ["DP-2"]))
+        assert settings.companion_screen_in_force({}) == ("off", "default") == settings.companion_screen_in_force({"companion_screen": 3})
+        assert settings.companion_screen_in_force({"companion_screen": "dp-2"}) == ("dp-2", "settings file")
+        hypr_bin = base / "hypr-bin"
+        hypr_bin.mkdir()
+        (hypr_bin / "hyprctl").write_text("#!/bin/sh\necho '" + json.dumps([
+            {"name": "DP-1", "description": "Example Desk 27", "focused": True},
+            {"name": "DP-2", "description": "Graphica Computer 12.3FHD", "focused": False}]) + "'\n")
+        (hypr_bin / "hyprctl").chmod(0o755)
+        hypr = {"PATH": f"{hypr_bin}:{os.environ.get('PATH', '')}", "HYPRLAND_INSTANCE_SIGNATURE": "check"}
+        assert "companion_screen: off (default)" in run_cli("get", "companion_screen").stdout
+        os_set = run_cli("set", "companion_screen", "DP-2", **hypr)
+        assert os_set.returncode == 0 and os_set.stdout.strip() == (
+            "Saved companion_screen = DP-2. Rook is not running, so it takes effect at Rook's next start."), os_set
+        assert json.loads(settings_path.read_text())["companion_screen"] == "DP-2"
+        os_gone = run_cli("set", "companion_screen", "HDMI-A-9", **hypr)
+        assert os_gone.returncode == 0 and os_gone.stdout.strip() == (
+            "Saved companion_screen = HDMI-A-9. Rook is not running, so it takes effect at Rook's next start. No monitor "
+            "that matches 'HDMI-A-9' is connected now, so Rook follows the focused monitor until one is. Connected "
+            "monitors: DP-1 (Example Desk 27); DP-2 (Graphica Computer 12.3FHD)."), os_gone.stdout
+        assert "companion_screen: HDMI-A-9 (settings file)" in run_cli("get", "companion_screen").stdout
+        assert "Rook could not ask Hyprland" in run_cli("set", "companion_screen", "HDMI-A-9",
+                                                        HYPRLAND_INSTANCE_SIGNATURE="").stdout  # No Hyprland here.
+        os_bad = run_cli("set", "companion_screen", " ")
+        assert os_bad.returncode != 0 and "companion_screen takes off" in os_bad.stderr, (os_bad.stdout, os_bad.stderr)
+        assert run_cli("set", "companion_screen", "graphica", **hypr).returncode == 0
+        assert run_cli("screens", **hypr).stdout.splitlines() == [
+            "DP-1: Example Desk 27", "DP-2 (companion screen): Graphica Computer 12.3FHD"]
+        assert run_cli("screens", HYPRLAND_INSTANCE_SIGNATURE="").returncode != 0
+        os_prev = run_cli("set", "companion_screen", "previous", **hypr)
+        assert os_prev.returncode == 0 and "Saved companion_screen = HDMI-A-9." in os_prev.stdout, os_prev.stdout
+        assert run_cli("set", "companion_screen", "Off", **hypr).stdout.startswith("Saved companion_screen = off. Rook is not")
+        assert "companion_screen: off (settings file)" in run_cli("get", "companion_screen").stdout
+
         th_set = run_cli("set", "smart_turn_threshold", "0.65")
         assert th_set.returncode == 0 and "Saved smart_turn_threshold = 0.65." in th_set.stdout, (th_set.stdout, th_set.stderr)
         saved = json.loads(settings_path.read_text())
@@ -1458,6 +1572,7 @@ def check_settings():
                             "smart_turn": {"value": st_mode, "source": st_source},
                             "smart_turn_threshold": {"value": st_thresh, "source": st_thresh_source},
                             "speak_thoughts": {"value": sp_mode, "source": sp_source},
+                            "companion_screen": dict(zip(("value", "source"), settings.companion_screen_in_force(cur))),
                             # A Rook that knows the engine settings, so a voice set applies at once.
                             **({k: {"value": cur.get(k, d), "source": "settings file"}
                                 for k, d in (("voice_engine", "small"), ("voice_medium", "jarvis-poe"))}
@@ -1481,6 +1596,7 @@ def check_settings():
                             "smart_turn_threshold": smart_turn_threshold_in_force(cur)[0],
                             "speak_thoughts": speak_thoughts_in_force(cur)[0],
                             "speak_thoughts_beats_pending": speak_thoughts_in_force(cur)[0] in ("beats", "both"),
+                            "companion_screen": settings.companion_screen_in_force(cur)[0],
                         }, "said": False}
                     else:
                         resp = {"ok": False, "error": "bad"}
@@ -1534,6 +1650,19 @@ def check_settings():
             live_sp_prev = run_cli("set", "speak_thoughts", "previous")
             assert live_sp_prev.returncode == 0 and "now thoughts" in live_sp_prev.stdout, (live_sp_prev.stdout, live_sp_prev.stderr)
             assert run_cli("set", "speak_thoughts", "off").returncode == 0
+            # companion_screen applies live: Rook moves at once, or says that no such monitor is connected now.
+            live_os = run_cli("set", "companion_screen", "graphica", **hypr)
+            assert live_os.stdout.strip() == ("Rook now lives on DP-2 (Graphica Computer 12.3FHD) as your companion "
+                                              "screen, whatever has focus. Media opens on the focused monitor."), (
+                live_os.stdout, live_os.stderr)
+            assert asked[-1][0] == "apply", asked
+            live_gone = run_cli("set", "companion_screen", "HDMI-A-9", **hypr)
+            assert live_gone.stdout.strip().startswith("Saved companion_screen = HDMI-A-9. No monitor that matches "
+                                                       "'HDMI-A-9' is connected now") and "DP-2 (Graphica" in \
+                live_gone.stdout, live_gone.stdout
+            live_off = run_cli("set", "companion_screen", "off", **hypr)
+            assert live_off.stdout.strip() == "Rook is back in overlay mode and follows the focused monitor.", \
+                live_off.stdout
 
             # Onboarding: the audition and a dry run save nothing, and each choice is checked before anything changes.
             def files():
@@ -1622,7 +1751,7 @@ def check_settings():
             bare = run_cli("onboard", "--scan", PATH=str(base / "no-tools"), HOME=str(base / "no-tools"))
             assert bare.returncode == 0 and "T3 Code: not installed.\nHerdr: not installed." in bare.stdout \
                 and "Background work: neither" in bare.stdout and "relay.py herdr install" in bare.stdout, bare.stdout
-            assert "Hello. Say: \"Hi, I'm Rook." in bare.stdout and "Model: already Claude Opus 5.5 at medium" in bare.stdout, \
+            assert "Hello. Say: \"Hi, I'm Rook." in bare.stdout and "Model: already Opus 5.5 at medium" in bare.stdout, \
                 bare.stdout
             assert "Build thread: no Claude Code, Antigravity or Codex" in bare.stdout, bare.stdout
             prefs = cfg_home / "rook/model-preferences.md"
@@ -1684,6 +1813,99 @@ def check_settings():
             tool = run_cli("set", "orchestrator", "herdr")  # Read at the next start: no apply, no voice line.
             assert tool.returncode == 0 and "from its next start" in tool.stdout \
                 and "speaks as" not in tool.stdout, (tool.stdout, tool.stderr)
+
+            # Starter threads, against a stand-in t3 first on PATH, never the real one. Every provider is set
+            # available in the scratch models file, so the picks are the same on any machine.
+            (cfg_home / "rook/models.toml").write_text("".join(f"[providers.{p}]\navailable = true\n"
+                                                              for p in ("claudeAgent", "codex", "antigravity")))
+            t3_bin = base / "t3-bin"
+            (t3_bin / "started").mkdir(parents=True)
+            (t3_bin / "projects").mkdir()
+            (t3_bin / "t3").write_text(f"#!{sys.executable}\n{FAKE_T3}")
+            (t3_bin / "t3").chmod(0o755)
+            fake_path = {"PATH": f"{t3_bin}:{os.environ.get('PATH', '')}"}
+            projects = base / "starter-projects"
+            demo = projects / "demo"
+            demo.mkdir(parents=True)
+
+            def t3_calls():
+                log = t3_bin / "calls.jsonl"
+                return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+            def starts():
+                return {p.stem: json.loads(p.read_text()) for p in (t3_bin / "started").glob("*.json")}
+
+            for args, words in ((("--starters", "lead", "--orchestrator", "pi"), "need T3 Code or Herdr"),
+                                (("--starters", "lead", "--orchestrator", "t3"), "needs --main-project"),
+                                (("--starters", "boss", "--orchestrator", "t3", "--main-project", str(demo)), "--starters takes"),
+                                (("--starters", "lead", "--orchestrator", "t3", "--main-project", str(Path.home())),
+                                 "holds the home folder or the projects folder"),
+                                (("--starters", "lead", "--orchestrator", "t3", "--projects-folder", str(projects),
+                                  "--main-project", str(projects)), "holds the home folder or the projects folder")):
+                bad = run_cli("onboard", "--voice", "none", *args, **fake_path)
+                assert bad.returncode != 0 and words in bad.stderr, (args, bad.stdout, bad.stderr)
+            scan = run_cli("onboard", "--scan", "--as", "t3")
+            assert "Starter threads: only with T3 Code or Herdr" in scan.stdout and "the Lead on Opus 5.5 at high effort, " \
+                "the Architect on Neon at high effort, the Designer on Opus 5.5 at high effort" in scan.stdout, scan.stdout
+            apply = ("onboard", "--voice", "none", "--orchestrator", "t3", "--projects-folder", str(projects),
+                     "--builder", "claudeAgent:claude-opus-5-5:high", "--starters", "lead,architect",
+                     "--main-project", str(demo), "--research-project")
+            dry = run_cli(*apply, "--dry-run", **fake_path)
+            assert dry.returncode == 0 and "start the lead starter \"demo\" on Opus 5.5 high, the architect starter " \
+                "\"Architect: demo\" on Neon high with t3 thread start" in dry.stdout and "project new research" in \
+                dry.stdout and not t3_calls(), (dry.stdout, dry.stderr)
+            real = run_cli(*apply, **fake_path)
+            assert real.returncode == 0 and "Not done" not in real.stdout, (real.stdout, real.stderr)
+            for words in ("Started Rook's build thread thread-rook-builder in T3 Code.",
+                          "Started the lead starter thread thread-demo, titled \"demo\", in T3 Code.",
+                          "Started the architect starter thread thread-architect-demo, titled \"Architect: demo\"",
+                          f"Made the research project at {projects / 'research'}."):
+                assert words in real.stdout, (words, real.stdout)
+            began = starts()
+            # One batch: the build thread and both starters ran side by side, each on its own role's model.
+            assert max(s["begin"] for s in began.values()) < min(s["end"] for s in began.values()), began
+            assert began["thread-demo"]["args"][-6:] == ["--provider", "claudeAgent", "--model", "claude-opus-5-5",
+                                                         "--option", "effort=high"], began["thread-demo"]["args"]
+            assert began["thread-architect-demo"]["args"][-6:] == ["--provider", "antigravity", "--model", "gemini-4-neon",
+                                                                   "--option", "thought_level=high"]
+            lead_brief = began["thread-demo"]["brief"]
+            assert "standing Project Lead thread for demo" in lead_brief and str(demo) in lead_brief \
+                and "## Model routing" in lead_brief and "Post-work checker: first of" in lead_brief \
+                and "⟦" not in lead_brief and "Change nothing in this first task." in lead_brief, lead_brief
+            # A starter is never a build thread.
+            threads = json.loads(settings_path.read_text())["build_threads"]
+            assert list(threads) == ["builder"] and threads["builder"]["thread"] == "thread-rook-builder", threads
+            again = run_cli(*apply, **fake_path)
+            assert again.returncode == 0 and "Rook's build thread thread-rook-builder already exists" in again.stdout \
+                and "The lead starter thread thread-demo already exists" in again.stdout and "The architect starter " \
+                "thread thread-architect-demo already exists" in again.stdout and "The research project at " in \
+                again.stdout and len(starts()) == 3, (again.stdout, again.stderr)
+            # relay.py starter: one starter alone, the owner's own template, and refusals before any t3 call.
+            listed = run_cli("starter", "list")
+            assert [line.split(":")[0] for line in listed.stdout.splitlines()] == ["lead", "architect", "designer"], \
+                listed.stdout
+            (cfg_home / "rook/starters").mkdir()
+            (cfg_home / "rook/starters/reviewer.md").write_text("Review {project} in {folder}. Keep {this} as it is.\n")
+            calls = len(t3_calls())
+            for args, words in ((("new", "lead", "--project", str(Path.home())), "holds the home folder"),
+                                (("new", "boss", "--project", str(demo)), "There is no starter named 'boss'"),
+                                (("new", "lead", "--project", str(demo), "--orchestrator", "pi"), "Usage"),
+                                (("new", "lead"), "Usage")):
+                bad = run_cli("starter", *args, **fake_path)
+                assert bad.returncode != 0 and words in bad.stderr, (args, bad.stdout, bad.stderr)
+            dry = run_cli("starter", "new", "designer", "--project", str(demo), "--orchestrator", "t3", "--dry-run",
+                          **fake_path)
+            assert dry.stdout.startswith("Dry run: nothing changed.") and "--title \"Designer: demo\"" in dry.stdout, dry.stdout
+            assert len(t3_calls()) == calls
+            for sid, title in (("designer", "Designer: demo"), ("reviewer", "Reviewer: demo")):
+                made = run_cli("starter", "new", sid, "--project", str(demo), "--orchestrator", "t3", **fake_path)
+                assert made.returncode == 0 and f"titled \"{title}\"" in made.stdout, (made.stdout, made.stderr)
+                twice = run_cli("starter", "new", sid, "--project", str(demo), "--orchestrator", "t3", **fake_path)
+                assert twice.returncode == 0 and "already exists, so I started no other" in twice.stdout, twice.stdout
+            assert starts()["thread-reviewer-demo"]["brief"].startswith(f"Review demo in {demo}. Keep {{this}} as it is.")
+            assert "--model claude-opus-5-5" in " ".join(starts()["thread-reviewer-demo"]["args"])  # The build role.
+            assert list(json.loads(settings_path.read_text())["build_threads"]) == ["builder"]
+            (cfg_home / "rook/models.toml").unlink()
 
             # One shared setup, in fresh scratch homes: nothing is ever lost or replaced.
             def home_with(name, **parts):
@@ -2011,10 +2233,19 @@ def herdr_command(argv):
         name = take_option(args, "--name") if verb == "start" else None
         model = take_option(args, "--model") if verb == "start" else None
         effort = take_option(args, "--effort") if verb == "start" else None
+        role = take_option(args, "--role") if verb == "start" else None
+        if role:  # The pick fills what the caller left out, in the same call.
+            import models
+            data = models.load()
+            try:
+                chosen = models.lookup(data, role, models.available(data))
+            except ValueError as error:
+                leave(str(error))
+            kind, model, effort = kind or chosen["herdr"], model or chosen["id"], effort or chosen["effort"]
         if len(args) != 2 or verb == "start" and not kind:
             leave("Usage: relay.py herdr send AGENT [--machine NAME] TEXT|-\n"
-                  "       relay.py herdr start FOLDER --kind KIND [--model MODEL] [--effort LEVEL] [--name NAME] "
-                  "[--machine NAME] TEXT|-")
+                  "       relay.py herdr start FOLDER --kind KIND|--role ROLE [--model MODEL] [--effort LEVEL] "
+                  "[--name NAME] [--machine NAME] TEXT|-")
         text = (sys.stdin.read() if args[1] == "-" else args[1]).strip()
         if not text:
             leave("Give the text as an argument or on stdin.")
@@ -2220,6 +2451,7 @@ def mailbox_command(argv):
                 else:
                     listed = all_open
                     held_count = 0
+            snoozed = 0 if show_all else len(mailbox.items(states=("snoozed",), now=now))
             if as_json:
                 json_items = [
                     {**item, "last_known_waiting": True}
@@ -2231,6 +2463,7 @@ def mailbox_command(argv):
                     "focus": focus,
                     "items": json_items,
                     "held_outside_focus": held_count,
+                    "snoozed": snoozed,
                     "errors": errors,
                 }, indent=2))
             else:
@@ -2243,6 +2476,7 @@ def mailbox_command(argv):
                     held_count=held_count,
                     show_all=show_all,
                     details=True,
+                    snoozed_count=snoozed,
                 ))
                 if held_count:  # What else waits, listed without ending the focus.
                     outside = [item for item in all_open if not mailbox.related(item, focus)]
@@ -2517,6 +2751,16 @@ def work_command(argv):
     # Who writes: Rook's own Claude, a T3 thread, which the entry records, or the owner in a terminal.
     thread, by = work_actor()
     now = time.time()
+    args = list(args)
+    role = take_option(args, "--role") if command == "add" else None
+    chosen = None
+    if role:  # Resolved before the entry is added, so a wrong role adds nothing.
+        import models
+        data = models.load()
+        try:
+            chosen = models.lookup(data, role, models.available(data))
+        except ValueError as error:
+            leave(str(error))
     if command == "list":
         since = None
         if args[:1] == ["--since"] and len(args) == 2:
@@ -2598,6 +2842,8 @@ def work_command(argv):
                         for key, value in entry.items() if key != "brief") + f"\nbrief:\n{entry.get('brief') or '(none kept)'}")
     elif command == "add":
         print(work_added_line(entry))
+        if chosen:
+            print("\n".join(models.pick_lines(chosen)))
     elif command in ("close", "drop"):
         verb = "Closed" if command == "close" else "Dropped"
         wish = work.sentence(entry["wish"]) if entry.get("wish") else ""
@@ -2874,12 +3120,12 @@ def timer_command(argv):
 
 def dark_command(argv):
     command, args = (argv[0] if argv else ""), argv[1:]
-    if command == "on":
+    if command in ("on", "hold"):
         until = None
         if args[:1] == ["--until"] and len(args) in (2, 3):
             until, _, rest = clock_time(args[1:])
             if rest:
-                leave("Usage: relay.py dark on [--for DURATION | --until TIME]")
+                leave(f"Usage: relay.py dark {command} [--for DURATION | --until TIME]")
         elif args[:1] == ["--for"] and len(args) == 2:
             parts = DURATION.fullmatch(args[1].lower())
             seconds = sum(int(n or 0) * unit for n, unit in zip(parts.groups(), (3600, 60, 1))) if parts else 0
@@ -2887,12 +3133,12 @@ def dark_command(argv):
                 leave(f"{args[1]!r} is not a duration Rook can go dark for. Use 30m, 1h, or 1h30m, up to 24h.")
             until = time.time() + seconds
         elif args:
-            leave("Usage: relay.py dark on [--for DURATION | --until TIME]")
-        answer = ask_rook("dark on", json.dumps({"until": until}))
+            leave(f"Usage: relay.py dark {command} [--for DURATION | --until TIME]")
+        answer = ask_rook(f"dark {command}", json.dumps({"until": until}))
     elif command in ("off", "status") and not args:
         answer = ask_rook(f"dark {command}")
     else:
-        leave("Usage: relay.py dark on [--for DURATION | --until TIME], dark off, or dark status")
+        leave("Usage: relay.py dark on|hold [--for DURATION | --until TIME], dark off, or dark status")
     if answer is None:
         leave(f"Rook is not running, so it cannot go dark: nothing answers at {INBOX}.")
     if not answer.get("ok"):
@@ -2906,13 +3152,19 @@ def dark_command(argv):
 
     if command == "on":
         utter(("Rook stays dark, now " if answer["extended"] else "Rook is dark ") + end(answer["dark"]) + ".")
+    elif command == "hold":
+        utter(("Rook still holds updates, now " if answer["extended"] else "Rook holds updates ") + end(answer["dark"])
+              + ".")
     elif command == "off":
-        utter(f"Rook is back online after {span(time.time() - answer['was']['since'])} dark." if answer["was"]
-              else "Rook was not dark.")
+        was = answer["was"]
+        utter(("Rook was not dark." if not was else
+               f"Rook released the updates it held for {span(time.time() - was['since'])}." if was.get("hold") else
+               f"Rook is back online after {span(time.time() - was['since'])} dark.")
+              + (f"\n\n{answer['brief']}" if answer.get("brief") else ""))
     else:
         dark = answer["dark"]
-        utter(f"Rook is dark since {time_of_day(dark['since'])}, {end(dark)}." if dark
-              else "Rook is not dark.")
+        utter(("Rook holds updates since " if dark.get("hold") else "Rook is dark since ")
+              + f"{time_of_day(dark['since'])}, {end(dark)}." if dark else "Rook is not dark.")
 
 
 def forge_command(argv):
@@ -3358,6 +3610,41 @@ def check_clip():
     print("Relay clip: all checks passed.")
 
 
+# A stand-in t3 for the starter and onboarding checks: projects, a thread list, and slow thread starts it records.
+FAKE_T3 = '''
+import json, pathlib, re, sys, time
+base = pathlib.Path(sys.argv[0]).parent
+args = sys.argv[1:]
+with open(base / "calls.jsonl", "a") as log:
+    log.write(json.dumps(args) + "\\n")
+def slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+if args[:2] == ["project", "add"]:
+    mark = base / "projects" / slug(args[2])
+    if mark.exists():
+        print("Error: project already exists", file=sys.stderr)
+        sys.exit(1)
+    mark.touch()
+    print("Added project p-" + slug(pathlib.Path(args[2]).name))
+    sys.exit(0)
+if args[:2] == ["thread", "list"]:
+    folder = args[args.index("--project") + 1]
+    rows = [json.loads(p.read_text()) for p in (base / "started").glob("*.json")]
+    print(json.dumps([{"threadId": r["id"], "title": r["title"]} for r in rows if r["args"][2] == folder]))
+    sys.exit(0)
+if args[:2] == ["thread", "start"]:
+    brief, begin = sys.stdin.read(), time.time()
+    time.sleep(1.5)
+    title = args[args.index("--title") + 1]
+    row = {"id": "thread-" + slug(title), "title": title, "args": args, "brief": brief, "begin": begin, "end": time.time()}
+    (base / "started" / (row["id"] + ".json")).write_text(json.dumps(row))
+    print(json.dumps({"threadId": row["id"]}))
+    sys.exit(0)
+print("the stand-in t3 does not know " + " ".join(args), file=sys.stderr)
+sys.exit(2)
+'''
+
+
 FAKE_HERDR = '''
 import json, pathlib, sys
 base = pathlib.Path(sys.argv[0]).parent
@@ -3392,6 +3679,8 @@ if verb == ["agent", "get"]:
     out({"agent": agents[args[2]], "type": "agent_info"})
 if verb == ["agent", "read"]:  # Like Herdr, only the last --lines lines.
     source = args[args.index("--source") + 1]
+    if source in state.get("no_sources", []):  # An older Herdr.
+        err("usage", f"unknown source {source}")
     if source == "recent-unwrapped" and args[2] in state.get("blocked_reads", []):
         err("agent_not_idle", "the pane is blocked")
     default = state.get("screens", {}).get(args[2], state.get("screen", ""))
@@ -3590,6 +3879,8 @@ def check_herdr():
             assert text.startswith(settings.render(watch.ANSWER)) and "nothing readable yet" in text, text
             delivered()
             assert poll(fake2=agent("fake2", "blocked", 8)) is None and (here, "herdr:fake2") in watcher.entries
+            fake(screens={"fake2": "Older output"}, visible_screens={"fake2": "Older output"})
+            assert poll(fake2=agent("fake2", "blocked", 8)) is None  # Older output is no prompt: the mark stays free.
             modal = "Would you like to run the following command?\n  git status\n\n› 1. Yes\n  2. No"
             fake(visible_screens={"fake2": modal + "\n" * 50})
             text, delivered, source = poll(fake2=agent("fake2", "blocked", 8))
@@ -3721,6 +4012,10 @@ def check_herdr():
         fake(visible_screens={"cl": ""}, screens={"cl": modal})
         assert "git status" in run("herdr", "read", "cl", "--lines", "3")[1]
         assert json.loads(calls.read_text().splitlines()[-1])[4] == "detection"
+        fake(visible_screens={}, screens={"cl": modal}, blocked_reads=[], no_sources=["visible", "detection"])  # Older Herdr.
+        assert "git status" in run("herdr", "read", "cl", "--lines", "3")[1]
+        fake(machines={"local": {"cl": agent("cl", "idle", 3, "claude"), "cx": agent("cx", "done", 3, "codex")}},
+             screens={"cl": claude_idle, "cx": codex_idle}, visible_screens={}, blocked_reads=[], no_sources=[])
         fake(machines={"local": {"cx": agent("cx", "done", 3, "codex")}}, blocked_reads=[],
              screens={"cx": codex_idle}, visible_screens={"cx": "› draft in progress"})
         assert "empty Codex composer" in run("herdr", "configure", "cx", "--effort", "low")[1]
@@ -3768,6 +4063,40 @@ def check_herdr():
         assert code == 0 and ["tab", "create", "--workspace", "w3", "--cwd", "/tmp/reuse", "--label", "codex",
                               "--no-focus"] in made, out
         assert not any(line[:2] == ["workspace", "create"] and "/tmp/reuse" in line for line in made), made
+        # --role fills the kind, model and effort in the same call, and agy takes an effort too.
+        fake(panes=[])
+        for args, words in ((["--role", "sol:xhigh"], ["--kind", "codex", "--pane", "w9:p1", "--", "--model", "gpt-6.2-sol",
+                                                        "-c", "model_reasoning_effort=xhigh"]),
+                            (["--kind", "agy", "--effort", "high"], ["--kind", "agy", "--pane", "w9:p1", "--", "--effort",
+                                                                     "high"])):
+            code, out = run("herdr", "start", "/tmp/role-proj", *args, "Begin.")
+            started = [json.loads(line) for line in calls.read_text().splitlines() if json.loads(line)[:2] == ["agent", "start"]]
+            assert code == 0 and started[-1][3:] == words, (out, started[-1])
+        assert "not a model family or role" in run("herdr", "start", "/tmp/role-proj", "--role", "gpt", "Begin.")[1]
+        # A starter in Herdr: started once through herdr start, never twice, and an agent whose brief never went gets it.
+        starter_env = {**env, "XDG_CONFIG_HOME": str(base / "config")}
+        (base / "config/rook").mkdir(parents=True)
+        (base / "config/rook/models.toml").write_text("".join(f"[providers.{p}]\navailable = true\n"
+                                                              for p in ("claudeAgent", "codex", "antigravity")))
+        (base / "proj-h").mkdir()
+
+        def starter(*args):
+            done = subprocess.run([sys.executable, str(SCRIPT), "starter", "new", *args, "--project", str(base / "proj-h"),
+                                   "--orchestrator", "herdr"], text=True, capture_output=True, env=starter_env)
+            return done.returncode, done.stdout + done.stderr
+        code, out = starter("lead")
+        started = [json.loads(line) for line in calls.read_text().splitlines() if json.loads(line)[:2] == ["agent", "start"]]
+        assert code == 0 and "Started lead-proj-h (claude)" in out and prompts("lead-proj-h") == 1, out
+        assert started[-1][2:] == ["lead-proj-h", "--kind", "claude", "--pane", "w9:p1", "--", "--model", "claude-opus-5-5",
+                                   "--effort", "high"], started[-1]
+        assert starter("lead") == (0, "The Herdr agent lead-proj-h already exists, so I started no other.\n")
+        assert prompts("lead-proj-h") == 1
+        live = json.loads(state_file.read_text())["machines"]["local"]
+        fake(machines={"local": {**live, "architect-proj-h": agent("architect-proj-h", "idle", kind="agy")}})
+        code, out = starter("architect")
+        assert code == 0 and "Sent to architect-proj-h." in out and prompts("architect-proj-h") == 1, out
+        assert not (base / "config/rook/settings.json").exists() or "build_threads" not in json.loads(
+            (base / "config/rook/settings.json").read_text())
         # Bug 3: Rook's own words in a watched send fill in the owner's name.
         real_ask = ask_watch
         globals()["ask_watch"] = lambda *args: {"ok": True}
@@ -4485,6 +4814,19 @@ def check():
         assert first[0] and first[1], first
         ast.parse = counting_parse
         assert light_dusts() == first and not parses
+
+        # relay.py surface acts on the owner's device: a T3 thread, or a program that is not Rook's agent, is refused
+        # before it reaches Rook. Rook's own agent gets through to the socket, which no Rook holds here.
+        for caller, want in (({"T3CODE_THREAD_ID": "thread-x"}, "Only Rook's own agent"), ({}, "Only Rook's own agent"),
+                             ({"ROOK_AGENT": "1"}, "Rook is not running")):
+            hits = len(trap_hits)
+            env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "ROOK_AGENT")}
+            env.update(caller, XDG_RUNTIME_DIR=str(iso / "run"))
+            for args in (["surface", "type", "hi"], ["surface", "note", "hi"], ["surface", "window"]):
+                done = subprocess.run([sys.executable, str(SCRIPT), *args], text=True, capture_output=True, env=env)
+                answer = json.loads(done.stdout)
+                assert done.returncode == 1 and answer["ok"] is False and want in answer["error"], (caller, args, done)
+            assert len(trap_hits) == hits, "a surface call reached the caller's Rook"
         with tempfile.TemporaryDirectory() as folder:
             sample = Path(folder) / "overlay.py"
             sample.write_text('LIGHT_LOOK = "ash"\nLIGHT_LOOKS = {"ash": {"description": "Soft ash"}}\n')
@@ -4592,6 +4934,19 @@ def check():
             dropped = run_cli(cd_state, ["work", "drop", "2"], cfg_dir=test_cfg)
             assert closed.returncode == 0 and closed.stdout.strip() == "Closed rook: fix the halo. It leaves the list. [id 1]", closed.stdout
             assert dropped.returncode == 0 and dropped.stdout.strip() == "Dropped acme-demo on nimbus-pc: export rounding. It leaves the list. [id 2]", dropped.stdout
+            # work add --role prints the model in the same call; a wrong role adds nothing.
+            role_state = Path(folder) / "role"
+            role_add = run_cli(role_state, ["work", "add", "tidy the docs", "--project", "rook", "--role", "sol:xhigh"],
+                               cfg_dir=test_cfg)
+            assert role_add.returncode == 0 and role_add.stdout.splitlines() == [
+                "Added work 1, drafted. Name work 1 in the brief.", "Model: Sol 6.2 xhigh.",
+                'modelSelection: {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", '
+                '"value": "xhigh"}]}', "t3: --provider codex --model gpt-6.2-sol --option reasoningEffort=xhigh",
+                "herdr: --kind codex --model gpt-6.2-sol --effort xhigh"], role_add.stdout
+            bad_role = run_cli(role_state, ["work", "add", "tidy more", "--project", "rook", "--role", "gpt"], cfg_dir=test_cfg)
+            assert bad_role.returncode != 0 and "'gpt' is not a model family or role" in bad_role.stderr, bad_role.stderr
+            assert len(work.load(role_state / "rook/work.json")["entries"]) == 1
+            assert "is not an option" in run_cli(role_state, ["work", "update", "1", "--role", "sol"], cfg_dir=test_cfg).stderr
             # relay.py opens the record's file in one place only: journal.with_sends, with its one rule for a file
             # the new Rook has not opened yet. tell and timer reach the record through Rook's socket, and the
             # mailbox commands through the mailbox's own checked open.
@@ -4878,6 +5233,26 @@ def check():
                 stop_srv.set()
                 srv.close()
                 thread.join(2)
+        # dark hold sends its own request, and dark off prints the brief Rook gives its own turn.
+        import contextlib
+        import io
+        asked, real_ask = [], ask_rook
+        answers = {"dark hold": {"ok": True, "dark": {"since": time.time(), "until": None, "hold": True},
+                                 "extended": False},
+                   "dark off": {"ok": True, "was": {"since": time.time() - 1800, "until": None, "hold": True},
+                                "brief": "You no longer hold updates. One message came in."}}
+        globals()["ask_rook"] = lambda cmd, body="", wait=300: asked.append((cmd, body)) or answers[cmd]
+        try:
+            for argv, said in ((["hold"], "Rook holds updates until"),
+                               (["off"], "Rook released the updates it held for thirty minutes.\n\n"
+                                         "You no longer hold updates. One message came in.\n")):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    dark_command(argv)
+                assert buf.getvalue().startswith(said), buf.getvalue()
+        finally:
+            globals()["ask_rook"] = real_ask
+        assert asked == [("dark hold", json.dumps({"until": None})), ("dark off", "")], asked
         # The trap stayed silent: no child and no in-process call reached a socket from the caller's runtime folder.
         time.sleep(0.1)
         assert not trap_hits, f"{len(trap_hits)} connection(s) reached the caller's rook.sock during the check."
@@ -4952,6 +5327,25 @@ def device_command(argv):
     except server.StoreUnavailable as error:
         leave(str(error))
     leave("Usage: relay.py device pair | list | revoke NAME")
+
+
+def surface_command(argv):
+    """Hand one line of text to the surface of the device in use, or read its focused window, through the running
+    Rook, which picks the device and checks the text. Rook's answer is printed as one JSON line, for a skill's helper
+    to read, and the exit status says whether it was ok. Only Rook's own agent may run it, in the device's turn: a
+    T3 thread or another program never acts on the owner's device, as only Rook marks a mailbox item asked."""
+    if not (argv == ["window"] or len(argv) == 2 and argv[0] in ("type", "note")):
+        leave("Usage: relay.py surface type|note TEXT|- | window")
+    if not os.environ.get("ROOK_AGENT"):
+        print(json.dumps({"ok": False, "status": None, "device": None,
+                          "error": "Only Rook's own agent hands text to a device, or reads its window."}))
+        sys.exit(1)
+    text = "" if argv == ["window"] else sys.stdin.read() if argv[1] == "-" else argv[1]
+    answer = ask_rook(f"surface {argv[0]}", text.strip(), wait=30)  # Typing a whole chat line takes seconds.
+    if answer is None:
+        answer = {"ok": False, "status": None, "device": None, "error": f"Rook is not running: nothing answers at {INBOX}."}
+    print(json.dumps(answer))
+    sys.exit(0 if answer.get("ok") else 1)
 
 
 def handoff_description(text):
@@ -6476,7 +6870,12 @@ def main():
         return timer_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "project":
         return project_command(sys.argv[2:])
-    if len(sys.argv) >= 2 and sys.argv[1] in ("set", "get", "voices", "fonts", "dusts", "themes"):
+    if len(sys.argv) >= 2 and sys.argv[1] == "models":
+        import models  # The routing loads only for its own commands.
+        return models.command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "starter":
+        return _onboard().starter_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] in ("set", "get", "voices", "fonts", "dusts", "themes", "screens"):
         return settings_command(sys.argv[1:])
     if len(sys.argv) >= 2 and sys.argv[1] == "pronounce":
         return pronounce_command(sys.argv[2:])
@@ -6514,6 +6913,8 @@ def main():
         return handoff_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "device":
         return device_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "surface":
+        return surface_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "tell":
         tell_args = list(sys.argv[2:])
         urgent = False
@@ -6536,6 +6937,8 @@ def main():
         if not answer.get("ok"):
             sys.exit(answer.get("error") or "Rook did not take the message.")
         print("Rook has the message.")
+        if thread_id and not any(found[1].lower() == "decision needed" for found in watch.PROOF_LINE.finditer(text)):
+            print("Next time, end the tell with a Decision needed: line, with the question or none.", file=sys.stderr)
         return
     if len(sys.argv) >= 2 and sys.argv[1] == "note":
         if len(sys.argv) not in (2, 3):

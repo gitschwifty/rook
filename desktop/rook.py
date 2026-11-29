@@ -26,6 +26,7 @@ from enum import Enum
 from pathlib import Path
 import sys
 import time
+from types import MappingProxyType
 from uuid import uuid4
 import wave
 
@@ -163,6 +164,8 @@ BATCH_AFTER_SECONDS = 60
 # Dark: the owner turned Rook off for a while. dark.json in the state folder holds since and until (None: until they end it),
 # so a restart stays dark. While dark, Rook holds every unprompted turn but a task timer, hides the swarm at rest, and
 # takes no screenshot; their own questions and timers still get answers. True lets their questions carry a screenshot.
+# Holding updates is dark with "hold" set: every unprompted turn is held the same way, but the swarm, the screenshots,
+# and the game watcher stay.
 DARK_SCREENSHOTS = False
 DARK_IMAGES = "Images: none. You are dark, so no screenshot was taken."
 # A watcher message that waited this long, such as through a long call, is dropped as old news.
@@ -200,6 +203,8 @@ TEST_LABEL = f"Typed test request from the build thread, not {OWNER}. Carry it o
 # One request on Rook's socket may be this large, and must arrive within this time.
 SOCKET_LIMIT = relay.SOCKET_LIMIT
 SOCKET_SECONDS = 10
+# What relay.py surface hands a device's surface: text it types into the focused window, or a note for an app there.
+SURFACE_TEXT = ("type", "note")
 # An audition waits at most this long for its lines, under Claude Code's 120 s shell limit. relay.py waits 110 s.
 AUDITION_SECONDS = 100
 # After the speech worker keeps failing, Rook shows its answers as text and tries the voice again this much later.
@@ -1755,15 +1760,23 @@ HELD_LINE = re.compile(r"Held while (?:⟦owner⟧|[^\n]{1,40}?) focused on anot
 def is_held(detail):
     """Whether a review item's detail starts with the held line, whatever name it was saved with."""
     return bool(HELD_LINE.match(detail or ""))
+
+
+def focus_held(item):
+    """Whether an item is a finish a focus held: a held review that no video or start held, which close once told."""
+    return item["kind"] == "review" and is_held(item["detail"]) and not str(item["run"] or "").startswith(
+        ("video:", "startup:"))
 MAILBOX_SECONDS = 2  # How long the owner's turn waits for its mailbox lines.
 RECAP_SECONDS = 30  # How long after a start the report waits for the mailbox to refresh from T3 and GitHub.
 
 
 def observe_item(kind, summary, source):
     """Record what needs the owner, self-contained, so Rook can tell them from the list alone. source has machine, thread,
-    parent_thread, project, run, pending_count, title, outcome and report, each optional. For a decision, summary
-    is its question. The title line names the thread; the detail holds the report and the owner's wish. kind None
-    means the thread's pending count is zero, which closes its waits. Return the item, or None."""
+    parent_thread, project, run, pending_count, title, listed (the roster's title), outcome and report, each optional.
+    For a decision, summary is its question. The title line names the thread; the detail holds the report and the
+    owner's wish. The mailbox keeps one decision per thread: its item says whether this ask is new or a repeat. kind
+    None means the thread's pending count is zero, which closes its waits. kind "open" reads the thread's decision
+    that still waits, open or snoozed, and writes nothing. Return the item, or None."""
     machine, thread = source.get("machine"), source.get("thread")
     if kind is None:
         if any(item["kind"] in ("needs", "question") and (item["machine"], item["thread"]) == (machine, thread)
@@ -1771,32 +1784,32 @@ def observe_item(kind, summary, source):
             mailbox.sync({"all_threads": [{"machine": machine, "thread_id": thread, "pending_count": 0}]},
                          now=source.get("observed_at"))
         return None
+    if kind == "open":
+        return max((item for item in mailbox.items(("open", "snoozed")) if item["kind"] == "decision" and thread
+                    and (item["machine"], item["thread"]) == (machine, thread)), key=lambda item: item["created"],
+                   default=None)
     entry = work_entry(machine, thread) or {}
     project = source.get("project") or work_project(machine, thread)
-    label = thread_name(source.get("title"), entry, project, thread)
+    label = thread_name(source.get("title"), entry, project, thread, source.get("listed"))
     report, detail = source.get("report") or "", None
     if kind == "needs":
-        summary = mailbox.needs_summary(label)
+        summary = mailbox.needs_summary(label, thread=thread)
         detail = mailbox.needs_detail(source.get("pending_count"), machine, thread, report=report)
     elif kind == "decision":
-        question, summary = summary, f"{label}: {summary}"
-        detail = "\n".join(part for part in (report, entry.get("wish") and f"{OWNER_START}'s wish: {entry['wish']}") if part)
-        # A decision filed with its run unknown, by a tell or by an older build that titled it with the bare question,
-        # is this one when the thread and the question match, whatever name each report gave the thread.
-        same = next((item for item in mailbox.items(("open", "snoozed")) if item["kind"] == "decision"
-                     and (item["machine"], item["thread"]) == (machine, thread) and not item["run"]
-                     and plain(item["summary"]).endswith(plain(question))), None)
-        if same:
-            return mailbox.revise(same["id"], summary, detail or None)
+        summary = f"{label}: {summary}"
+        # Only a wish the thread still works on: an old finished wish of the same thread is not this decision's.
+        wish = entry.get("wish") if entry.get("state") in WISH_STATES else None
+        detail = "\n".join(part for part in (report, wish and f"{OWNER_START}'s wish: {wish}") if part)
     return mailbox.observe(kind, summary, detail=detail or None, machine=machine, thread=thread,
                            parent_thread=source.get("parent_thread"), project=project, run=source.get("run"),
                            pending_count=source.get("pending_count"), observed_at=source.get("observed_at"))
 
 
-def thread_name(title, entry, project, thread):
-    """A thread's name for a title line: its own title, a build thread's name, or its work entry's title or wish."""
+def thread_name(title, entry, project, thread, listed=None):
+    """A thread's name for a title line, the same in every report: a build thread's name, the roster's title (listed),
+    the watcher's title, its work entry's title, else its project. Never a wish."""
     builds = {value: f"The {name.capitalize()} build thread" for name, value in relay.active_build_threads().items()}
-    return mailbox.thread_label(title or builds.get(thread) or entry.get("title") or entry.get("wish"), project, thread)
+    return mailbox.thread_label(builds.get(thread) or listed or title or entry.get("title"), project, thread)
 
 
 def report_lead(text, limit=160):
@@ -1811,7 +1824,7 @@ def held_review(event, source, text, run=None):
     machine, thread = source.get("machine"), source.get("thread")
     entry = work_entry(machine, thread) or {}
     project = source.get("project") or work_project(machine, thread)
-    label = thread_name(source.get("title"), entry, project, thread)
+    label = thread_name(source.get("title"), entry, project, thread, source.get("listed"))
     if event == "show":
         try:
             data = json.loads(text)
@@ -1829,12 +1842,12 @@ def held_review(event, source, text, run=None):
                            parent_thread=source.get("parent_thread"), project=project, run=run or source.get("run"))
 
 
-def plain(text):
-    return " ".join(str(text).split()).lower()
+WISH_STATES = ("sent", "running", "waiting")  # A work entry whose wish a decision's detail may carry.
 
 
 def work_entry(machine, thread):
-    """The thread's newest entry in the work list, for its title and wish. work_project finds its project."""
+    """The thread's newest entry in the work list, for its title and, while it is active, its wish. work_project finds
+    its project."""
     if not thread:
         return None
     try:
@@ -1878,15 +1891,15 @@ def focus_source(source):
     return {**source, "project": source.get("project") or work_project(source.get("machine"), source.get("thread"))}
 
 
-def record_pending(action, machine, thread, value, title=None):
+def record_pending(action, machine, thread, value, title=None, listed=None):
     """Record what a t3_pending_request call showed for one thread, from watch.pending. A complete list of request
     ids makes each a question item and closes the thread's questions that left it. A read gives a question its
     words, every option, and the field count. An answer T3 accepted closes that exact question. title is the
-    watcher's title for the thread."""
+    watcher's title for the thread, and listed the roster's."""
     mine = [item for item in mailbox.items(("open", "snoozed")) if (item["machine"], item["thread"]) == (machine, thread)]
     questions = {(item["request"] or {}).get("id"): item for item in mine if item["kind"] == "question"}
     entry = work_entry(machine, thread) or {}
-    label = thread_name(title, entry, work_project(machine, thread), thread)
+    label = thread_name(title, entry, work_project(machine, thread), thread, listed)
     if action == "respond":
         request, answers = value
         if request in questions:  # The owner's answer, without Rook's context after it.
@@ -1956,13 +1969,26 @@ def nudge_items(now):
 def nudge_text(item, others):
     """The nudge turn: one item, named whole, with a count of the rest."""
     render = relay.settings.render
+    # Its title in plain words, to be said aloud. The id is for the command only.
     return (render(f"{OWNER_START} is free now, and this still waits on {pn('him')}: ")
-            + mailbox.format_line(item, time.time())[2:]
+            + f"{item['summary']} [id {item['id']}]" + inline_detail(item)
             + (f"\n{relay.words(others).capitalize()} more {'waits' if others == 1 else 'wait'} after it." if others else "")
             + render(f"\nBring it to {OWNER} now, in two or three sentences, as the one thing to deal with: what it is, "
                      f"and what {pn('he has', 'they have')} to do or decide, with a question's options. When "
                      f"{pn('he says', 'they say')} later or not right now, run {_desk.python_exe()} {ROOT}/desktop/relay.py "
                      f"mailbox snooze {item['id']} --until 2h, or the time {pn('he names', 'they name')}."))
+
+
+def close_answered(machine, thread, message):
+    """The owner's own turn sent a message that landed in a thread: it answers each decision of that thread, and of
+    its child threads, that the owner has heard, asked or named in a counted mention. Each closes as answered with
+    the message's first paragraph, so mailbox list --all shows what closed it. Return the ids closed."""
+    closed = []
+    for item in mailbox.items(("open", "snoozed")):
+        if item["kind"] == "decision" and (item["asked_at"] or item["checkin_count"]) and (
+                (item["machine"], item["thread"]) == (machine, thread) or item["parent_thread"] == thread):
+            closed.append(mailbox.answer(item["id"], message.strip().split("\n\n")[0] or "Sent to its thread.")["id"])
+    return closed
 
 
 def closing_call(name, tool_input):
@@ -2016,7 +2042,7 @@ def checkin_line(due, more, now):
         if item["checkin_count"] and item["kind"] != "reminder":
             reminder = f" (a reminder: it has waited {mailbox.short_age(item['created'], now).removesuffix(' ago')})"
             text = (text[:-len(suffix)] + reminder + suffix) if text.endswith(suffix) else (text + reminder)
-        parts.append(text)
+        parts.append(text + inline_detail(item))
     named = "; ".join(parts)
     named += "" if named.endswith((".", "?", "!")) else "."
     has_repeat = any(item["checkin_count"] and item["kind"] != "reminder" for item in due)
@@ -2028,6 +2054,12 @@ def checkin_line(due, more, now):
             + (" A reminder closes once spoken; put it in the first paragraph, plainly, without how long it has waited."
                if has_reminder else "")
             + " Ask nothing about them now.")
+
+
+def inline_detail(item):
+    """An item's detail for a due check-in or nudge, up to mailbox.INLINE_DETAIL_LIMIT, or "" when it has none."""
+    text = mailbox.format_description(item, mailbox.INLINE_DETAIL_LIMIT).strip()
+    return f" Detail: {text}" if text else ""
 
 
 def item_lines(items, now, failed=None):
@@ -2046,6 +2078,16 @@ def card_summary(request, short_name):
                     return " ".join(item["question"].split())[:200]
         return f"{short_name} asked a question."
     return f"{short_name} requests {tool}."
+
+
+def load_dark():
+    """Dark mode from dark.json: {"since", "until", "hold"}, kept across restarts. None when Rook is online."""
+    try:
+        dark = json.loads((STATE / "dark.json").read_text())
+        return {"since": float(dark["since"]), "until": None if dark.get("until") is None else float(dark["until"]),
+                "hold": bool(dark.get("hold"))}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def load_inbox_json(path):
@@ -2388,8 +2430,8 @@ def _build_threads_prompt_section():
         f"line says it is missing or unreadable. When {OWNER} names a "
         f"thread, {pn('his')} choice wins. Otherwise use the file's thread, or {names[0]} when it names none. Pass "
         f"any temporary build note from the file in the brief, clearly apart from {OWNER}'s words. When a "
-        f"temporary note's end has passed, ask {OWNER} once whether to keep it. A routing or model preference that "
-        f"{OWNER} states goes in that file only, as the rook:delegate skill's model steps say. "
+        f"temporary note's end has passed, ask {OWNER} once whether to keep it. A build thread routing preference that "
+        f"{OWNER} states goes in that file only. Other model choices follow the rook:delegate skill's model steps. "
         "A follow-up goes to the "
         "thread that already holds that work. A question to look into, even about your voice or "
         "tools, is research: answer it yourself or follow the rook:delegate skill's research steps. "
@@ -2433,6 +2475,7 @@ class Companion:
     sends_task = None  # The start's lookup of sends whose outcome the last runs never saw.
     phone = None  # The session for clients that attach, such as the owner's phone, from __init__.
     phone_turns = frozenset()  # Turns a device sent, whose answers go to that device and are not spoken here.
+    turn_clients = MappingProxyType({})  # turn: the device that sent it. __init__ gives each Companion its own.
     phone_task = None  # The phone server's start, which runs beside Rook's own.
     answer_items = frozenset()  # Speech ids of answers. A timer line or an audition is not one, and owes nothing.
     recording_task = None  # The task that records, transcribes, and sends a spoken request.
@@ -2612,6 +2655,7 @@ class Companion:
         self.delegating = {}  # tool_use id: (tool name, input) of calls that may hand work to a T3 thread.
         self.phone = session.PhoneSession(self)  # Clients that attach, such as the owner's phone. Its server starts in run.
         self.phone_turns = set()  # Turns a device sent, whose answers go to that device and are not spoken here.
+        self.turn_clients = {}  # turn: the device that sent it, while it runs, for that device's surface.
         self.restarts = {"overlay": [], "voice": []}  # When each child last died on its own.
         self.failure = None  # Why Rook stops with an error, so systemd restarts it.
         self.waiters = {}  # turn id: future for the answer, for typed requests that wait for it.
@@ -2644,14 +2688,9 @@ class Companion:
         self.missed_events = 0  # Game events dropped as stale after waiting out a call, for the owner's next request.
         self.call_seen_at = 0.0  # When delivery last saw another program record, on the wall clock.
         self.held_note = None  # The restart note of a startup report that waits for the owner.
-        try:  # Dark mode: {"since", "until"}, kept across restarts. None when Rook is online.
-            self.dark = json.loads((STATE / "dark.json").read_text())
-            self.dark = {"since": float(self.dark["since"]),
-                         "until": None if self.dark.get("until") is None else float(self.dark["until"])}
-        except (OSError, ValueError, KeyError, TypeError):
-            self.dark = None
+        self.dark = load_dark()
         self.dark_held = []  # (time, item) of each unprompted turn held while dark, oldest first.
-        self.dark_ended = None  # (since, ended) of the last dark, until the turn that says Rook is back is given.
+        self.dark_ended = None  # (since, ended, hold) of the last dark, until the turn that says Rook is back is given.
         self.silenced_turn = None  # The turn whose voice the owner silenced: the rest of its answer is written only.
         self.silenced_at = None  # When they silenced it, for one line on Claude's next turn.
         self.matt_turn = False  # Whether the latest turn is the owner's own request, spoken or typed.
@@ -3289,6 +3328,36 @@ class Companion:
             return "Mode: World of Warcraft. Images: none. Screenshots are off in Rook's settings.", []
         return await self.game.screenshots(window)
 
+    def no_images(self):
+        """Why the images a device sent with a request are dropped, or None: the owner turned screenshots off. Dark
+        does not drop them: the owner sent them with a question, which Rook answers while dark."""
+        if relay.read_settings()[0].get("screenshots") == "off":
+            return "screenshots are off in Rook's settings"
+        return None
+
+    async def surface_shots(self, surface):
+        """A device request's (label, shots) from the device's surface (docs/thin-clients.md): its focused window, as a
+        request at the desk carries the desk's. None when the device names no focused window, so the request carries
+        no screen context. While dark nothing is captured, as at the desk; holding updates keeps the screenshots."""
+        if self.gone_dark() and not DARK_SCREENSHOTS:
+            return await self.no_shots(False)
+        window = await surface.window()
+        if not window:
+            return None
+        return await self.bounded_shots(self.surface_screenshot(surface, window), False)
+
+    async def surface_screenshot(self, surface, window):
+        """(label, shots): the focused window on a device, through its surface, at most 2000 px wide as at the desk."""
+        if relay.read_settings()[0].get("screenshots") == "off":
+            return "Images: none. Screenshots are off in Rook's settings.", []
+        width, height = window["width"], window["height"]
+        shot = await surface.capture(0, 0, width, height, scale=min(1, 2000 / width))
+        if not shot:
+            return f"Images: none. The focused window on the {surface.name} could not be captured.", []
+        app, title = window.get("app"), window.get("title")
+        named = f"{app}: {title}" if app and title and app != title else app or title or "no name"
+        return f"Images: 1 is the focused window on the {surface.name} ({named}).", [shot]
+
     async def screenshot(self, window):
         """Return (label, shots): the line that says what Claude sees, and the focused window's image,
         or no image when the focused window cannot be identified with certainty."""
@@ -3408,6 +3477,9 @@ class Companion:
             # Every await of the mailbox comes before the turn is registered, so nothing can come between the two.
             lines, checkin_ids, release = await self.mailbox_lines(self.held_note is not None, spend)
             carried = carried + checkin_ids
+        elif source in ("spoken", "typed") and not client:  # Dark or holding: the owner's turn still keeps a focus alive.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.mail(mailbox.focus_touch), MAILBOX_SECONDS)
         if not self.agent or self.agent.returncode is not None:
             await self.launch_agent()
         # A question sent during the warm-up can be folded into it and lost. Wait for it to end.
@@ -3462,6 +3534,7 @@ class Companion:
             trace.end("journal")
         if client:
             self.phone_turns.add(turn)
+            self.turn_clients[turn] = client
         if inbox_entries:
             # Delivered atomically with the request row in SQLite; without a store, drop from inbox.json now.
             self.inbox.forget(inbox_entries, persist=not self.journal)
@@ -3527,8 +3600,12 @@ class Companion:
             since = relay.time_of_day(self.dark["since"])
             until = (f"until {relay.time_of_day(self.dark['until'])}" if self.dark["until"]
                      else f"until {OWNER} ends it")
-            now += relay.settings.render(f"\nYou are dark, since {since} and {until}. Answer only this; mention nothing "
-                                         f"that is held, and stay dark unless {OWNER} says to come back online.")
+            off = f"run {_desk.python_exe()} {ROOT}/desktop/relay.py dark off at once, and give the brief from its output"
+            now += relay.settings.render(
+                f"\nYou hold updates, since {since} and {until}. Answer only this, and mention nothing that is held. "
+                f"When {OWNER} asks for the updates, {off}." if self.dark.get("hold")
+                else f"\nYou are dark, since {since} and {until}. Answer only this, and mention nothing that is held. "
+                f"When {OWNER} asks you to wake up or come back, {off}. Never ask first.")
         extras = len(now)  # What follows is this turn's alone, and goes along if the watchdog gives it again.
         if self.silenced_at:  # Once: Claude must not assume the owner heard that answer.
             now += relay.settings.render(f"\n{OWNER_START} silenced your voice at "
@@ -3661,6 +3738,9 @@ class Companion:
                         self.phone.finish_speech_queue(turn)
                 if self.phone_turns:
                     self.phone_turns.difference_update(completed)
+                if self.turn_clients:
+                    for turn in completed:
+                        self.turn_clients.pop(turn, None)
                 self.log("response", turns=completed, status=message.get("terminal_reason") or
                          message.get("subtype"), text=answer,
                          spoken=spoken_lead(answer) if answer and not message.get("is_error") else None,
@@ -3795,10 +3875,21 @@ class Companion:
                         else:  # An answer to a thread's question is a send to it; listing or reading them only reads.
                             self.show(None, activity="t3_pending_request" if args.get("action") == "respond"
                                       else "t3_thread_read")
+                if (getattr(self, "companion_screen_on", False) and message.get("parent_tool_use_id") is None
+                        and not self.warming and self.latest_turn in self.pending_turns
+                        and self.capture_finished.is_set()):
+                    # The companion stage's panel shows what the tool works on: the phone's own detail, a file's name, a
+                    # command's first 80 characters or a thread's title (session.tool_activity).
+                    title_of = self.phone.title_of if self.phone else (lambda _thread: None)
+                    for block in message["message"]["content"]:
+                        found = session.tool_activity(block.get("name") or "", block.get("input"), title_of) \
+                            if block.get("type") == "tool_use" else None
+                        if found and found[1]:
+                            self.show(None, activity_detail=found[1])
                 for block in message["message"]["content"]:
-                    if (block.get("type") == "tool_use"
-                            and "relay.py dark on" in str((block.get("input") or {}).get("command"))):
-                        self.dark_call = self.latest_turn  # Its turn, not a dark on from outside, goes quiet.
+                    if block.get("type") == "tool_use" and re.search(
+                            r"relay\.py dark (on|hold|off)\b", str((block.get("input") or {}).get("command"))):
+                        self.dark_call = self.latest_turn  # Its turn, not a dark call from outside, goes quiet or hears the brief.
                     if block.get("type") == "tool_use" and re.search(
                             r"relay\.py media (pause|play|toggle)", str((block.get("input") or {}).get("command"))):
                         self.hush_paused = []  # The owner asked for a media change, so Rook resumes nothing it paused.
@@ -3826,7 +3917,8 @@ class Companion:
                         call[2] = True
                     if block.get("type") == "tool_result" and block.get("tool_use_id") in getattr(self, "closing_calls", ()):
                         self.closing_calls.discard(block.get("tool_use_id"))
-                        if not block.get("is_error"):
+                        # Rook's own calls close no flow of the owner's. A stand-in in the checks may not know the turn.
+                        if not block.get("is_error") and getattr(self, "matt_turn", False):
                             self.flow_closed_at = time.time()
                     if block.get("type") == "tool_result" and (call := self.delegating.pop(block.get("tool_use_id"), None)):
                         if call[0] in SEND_TOOLS and isinstance(call[1], dict) and (
@@ -3834,6 +3926,9 @@ class Companion:
                             if outcome := send_outcome(call[0], block.get("content"), block.get("is_error")):
                                 self.journal_write("send_settle", key, *outcome)
                             self.settle_fan(key, outcome[0] if outcome else "unknown")
+                            if (call[0] == "mcp__t3__t3_thread_send" and outcome and outcome[0] == "landed"
+                                    and getattr(self, "matt_turn", False)):
+                                self.loop.create_task(self.answered_by_send(key, call[1]))
                         if roster := getattr(self, "roster", None):  # Stand-ins in the checks may have none.
                             watch.note_tool(roster, *call, block.get("content"), block.get("is_error"))
                         if call[0] in ROSTER_TOOLS:  # Only the roster follows these, and a settle quiets the watch.
@@ -3919,6 +4014,7 @@ class Companion:
             retrying = {entry[0] for entry in stall[1]} if stall and not stopped else set()
             self.perf_log.finish_turns(self.pending_turns - retrying, "agent_closed")
         self.pending_turns.clear()
+        self.turn_clients = {}  # No turn runs, so no device is in use.
         self.silent_turns = ()
         self.stream_text = None
         self.finish_deferred(heard=False)
@@ -4335,17 +4431,19 @@ class Companion:
                 self.journal_write("clear_wait")
             self.latest_turn = None
             self.pending_turns.clear()
+            self.turn_clients = {}
             self.close_cards("stopped", deny=True)  # Shown and waiting alike: none of their tools runs.
             self.harness.interrupt(self.agent)
 
-    def speech(self, text):
-        """The speak message for the speech worker. Every turn speaks at the voice_volume setting, in the game too."""
-        return {"type": "speak", "id": self.voice_id, "text": text}
+    def speech(self, text, packed=False):
+        """The speak message for the speech worker. Every turn speaks at the voice_volume setting, in the game too.
+        packed marks a continuation whose first sentence was already spoken: the medium voice packs it from the start."""
+        return {"type": "speak", "id": self.voice_id, "text": text, **({"packed": True} if packed else {})}
 
-    def say(self, spoken, loop=True):
+    def say(self, spoken, loop=True, packed=False):
         """Queue an answer's spoken part, one speech item per step mark, so each step lights as its sentence plays.
         Without marks, a scene shown in this turn takes its steps in turn while the speech plays."""
-        self.replay_note("say", (spoken, loop))
+        self.replay_note("say", (spoken, loop, packed))
         if self.diagram_names and not STEP_MARK.search(spoken):
             spoken = name_marks(spoken, self.diagram_names, self.diagram_seen)
         parts = voice_parts(spoken)
@@ -4362,7 +4460,7 @@ class Companion:
             elif loop and self.scene_steps and len(parts) == 1 and not self.diagram_seen:
                 seconds = max(STEP_LOOP_SECONDS, len(text) * self.speech_rate / self.scene_steps)
                 self.step_loop = (self.voice_id, seconds)
-            message = self.speech(text)
+            message = self.speech(text, packed)
             if self.perf_log is not None and self.perf_log.queue_audio(self.latest_turn, self.voice_id):
                 message["perf"] = True
             self.send_speech(message)
@@ -4406,9 +4504,9 @@ class Companion:
         if key is None or key != self.staged:
             return
         self.staged = self.staged_item = None
-        if fallback and (self.dark or not self.matt_here(None)):
+        if fallback and (self.gone_dark() or not self.matt_here(None)):
             self.show(None, render={"reveal": key, "drop": True})
-            self.log("render", action="drop", dark=bool(self.dark))
+            self.log("render", action="drop", dark=self.gone_dark())
             return
         self.show(None, render={"reveal": key})
         self.scene_at = time.monotonic()  # The scene's hold after the answer counts from here.
@@ -4667,7 +4765,7 @@ class Companion:
             rest = text[len(prefix):].lstrip()
             if unmarked(rest):
                 if desk:
-                    self.say(rest, loop=not STEP_MARK.search(text))
+                    self.say(rest, loop=not STEP_MARK.search(text), packed=True)
                 else:
                     self.phone.queue_speech(self.latest_turn, [part for _, part in voice_parts(rest)])
             elif desk and ended is not None:
@@ -4989,12 +5087,14 @@ class Companion:
         font, dust = relay.font_in_force(saved)[0], relay.light_dust_in_force(saved)[0]
         theme_pack = relay.theme_pack_in_force(saved)[0]
         stage = relay.stage_in_force(saved)[0]
-        if self.overlay and self.overlay.returncode is None and (font or dust or theme_pack or self.dark or self.held_waiting):
+        companion_screen = relay.companion_screen_in_force(saved)[0]
+        self.companion_screen_on = companion_screen != "off"  # The companion stage's panel shows what a running tool works on.
+        if self.overlay and self.overlay.returncode is None and (font or dust or theme_pack or self.gone_dark() or self.held_waiting):
             waiting = ("TIMER WAITING" if self.held_waiting["kind"] == "timer" else "WAITING") if self.held_waiting else ""
             send(self.overlay, {**({"font": font} if font else {}), **({"light_dust": dust} if dust else {}),
                                 **({"pack": theme_pack} if theme_pack else {}),
-                                "stage": stage == "on",
-                                **({"dark": True} if self.dark else {}),
+                                "stage": stage == "on", "companion_screen": None if companion_screen == "off" else companion_screen,
+                                **({"dark": True} if self.gone_dark() else {}),
                                 **({"waiting": waiting} if waiting else {})})
 
     def voice_values(self, saved=None):
@@ -5071,6 +5171,8 @@ class Companion:
                                              "light_dust": {"value": dust, "source": dust_source},
                                              "theme": {"value": theme_pack, "source": theme_source},
                                              "stage": {"value": stage, "source": stage_source},
+                                             "companion_screen": dict(zip(("value", "source"),
+                                                                    relay.companion_screen_in_force(saved))),
                                              "listen_after": {"value": listen, "source": listen_source},
                                              "smart_turn": {"value": st_mode, "source": st_source},
                                              "smart_turn_threshold": {"value": st_thresh, "source": st_thresh_source},
@@ -5174,6 +5276,7 @@ class Companion:
                                              "light_dust": relay.light_dust_in_force(saved)[0],
                                              "theme": relay.theme_pack_in_force(saved)[0],
                                              "stage": relay.stage_in_force(saved)[0],
+                                             "companion_screen": relay.companion_screen_in_force(saved)[0],
                                              "listen_after": relay.listen_after_in_force(saved)[0],
                                              "smart_turn": relay.smart_turn_in_force(saved)[0],
                                              "smart_turn_threshold": relay.smart_turn_threshold_in_force(saved)[0],
@@ -5237,10 +5340,19 @@ class Companion:
                 if urgent:
                     source["urgent"] = True
                 source["title"] = self.watched_title(source)
-                if asks := watch.decision(text):  # A report that asks the owner to decide says so first.
-                    text = f"{watch.DECISION}{asks}\n{text}"
-                    source["blocked"] = True
-                    source["item"] = await self.capture_item("decision", asks, source)  # Its run is not known here.
+                asks, note = watch.decision(text), ""
+                if ask := asks or watch.prose_decision(text):  # Its run is not known here.
+                    item = await self.capture_item("decision", ask, source) or {}
+                    fresh = item.get("state") == "open" and item.get("ask", "new") == "new"
+                    if asks and (fresh or not item):  # A new ask, or one the mailbox could not file, says so first.
+                        text = f"{watch.DECISION}{asks}\n{text}"
+                        source["blocked"] = True
+                    if item.get("state") == "open":  # A snoozed ask stays out of the turn, so it never counts as heard.
+                        source["item"] = item["id"]
+                    note = "" if fresh else watch.waiting_line(item)
+                elif thread:  # A report from a thread whose decision still waits names it.
+                    note = watch.waiting_line(await self.capture_item("open", None, source) or {})
+                text += f"\n{note}" if note else ""
                 await self.inbox.put_kept(("inbox", text, source))
                 if thread:
                     self.loop.create_task(self.watcher.note_tell(thread, asks))
@@ -5272,7 +5384,7 @@ class Companion:
         if verb == "timer":
             return self.timer_request(arg.strip(), body.strip())
         if verb == "dark":
-            return self.dark_request(arg.strip(), body.strip())
+            return await self.dark_off() if arg.strip() == "off" else self.dark_request(arg.strip(), body.strip())
         if verb == "idle":  # relay.py daily-restart restarts Rook only when idle says so.
             # A turn held only because the owner is away does not count: the next Rook keeps its text.
             # relay.py restart waits only until busy is empty: no recording, turn, warm-up or speech.
@@ -5331,11 +5443,43 @@ class Companion:
         if verb == "device" and arg.startswith("revoke "):
             if not (self.phone and self.phone.server):
                 return {"ok": False, "error": "The phone server is not running."}
-            return {"ok": True, "revoked": await self.phone.server.revoke_device(arg.split(" ", 1)[1].strip())}
+            return {"ok": True, "revoked": await self.phone.revoke(arg.split(" ", 1)[1].strip())}
         if verb == "ask":
             flags = arg.split()
             return await self.ask(body.strip()[:20000], image="--no-image" not in flags, test="--test" in flags)
+        if verb == "surface":
+            return await self.surface_request(arg.strip(), body.strip())
         return {"ok": False, "error": f"Unknown request {verb!r}."}
+
+    async def surface_request(self, action, text):
+        """relay.py surface type|note|window: hand text to the surface of the device in use, or read its focused window
+        (docs/thin-clients.md). That is only the device whose turn runs now. Typing needs the owner's yes in the
+        conversation first, which the skill that calls it asks for. Rook checks the text, never logs it, and answers
+        {"ok", "status", "device", "error"}, or for window {"ok", "device", "window", "error"}, with device null when
+        no surface takes it."""
+        def answer(ok=False, status=None, device=None, error=None):
+            return {"ok": ok, "status": status, "device": device, "error": error}
+        if action not in (*SURFACE_TEXT, "window"):
+            return answer(error="Say surface type TEXT, surface note TEXT, or surface window.")
+        given = action in SURFACE_TEXT
+        # One line with no control characters: typed into a window, a newline or a control key would act there, as
+        # Enter sends a chat line. How long a line may be is the device's own rule, which it answers with a status.
+        if given and (not text or any(ord(ch) < 32 or 127 <= ord(ch) < 160 for ch in text)):
+            return answer(error="Give one line of text, with no control characters.")
+        running = self.latest_turn in self.pending_turns and self.turn_clients.get(self.latest_turn)
+        found = running and self.phone and self.phone.surface(running)
+        found = found if found and action in found.abilities else None
+        if not found:
+            return answer(error=f"No device in use offers Rook a surface that can {action} text." if given
+                          else "No device in use offers Rook its focused window.")
+        if action == "window":
+            window = await found.window()
+            return {"ok": window is not None, "device": found.name, "window": window,
+                    "error": None if window else f"The {found.name} named no focused window."}
+        ok, status = await (found.type(text) if action == "type" else found.note(text))
+        self.log("surface_text", action=action, device=found.device_id, ok=ok, status=status, chars=len(text))
+        return answer(ok, status, found.name, None if ok else f"The {found.name} did not take it"
+                      + (f": it answered {status}." if status else ", or did not answer in time."))
 
     async def show_request(self, body):
         """relay.py show: close the viewer, or show a file. A file on another machine is copied here first. A T3
@@ -5662,16 +5806,15 @@ class Companion:
         self.log("timer_set", **timer)
         return {"ok": True, "timer": timer}
 
+    def gone_dark(self):
+        """Whether Rook is dark, not only holding updates: the swarm hides at rest, and nothing is captured."""
+        return bool(self.dark) and not self.dark.get("hold")
+
     def dark_request(self, command, body):
-        """relay.py dark on, off, and status. on while dark replaces the end time."""
+        """relay.py dark on, hold, and status. on or hold while dark or holding replaces the end time and the mode."""
         if command == "status":
             return {"ok": True, "dark": self.dark}
-        if command == "off":
-            was = self.dark
-            if was:
-                self.end_dark("owner")
-            return {"ok": True, "was": was}
-        if command != "on":
+        if command not in ("on", "hold"):
             return {"ok": False, "error": f"Unknown dark request {command!r}."}
         try:
             until = json.loads(body or "{}").get("until")
@@ -5680,36 +5823,71 @@ class Companion:
             return {"ok": False, "error": "Dark needs an end time or none."}
         if until is not None and not time.time() < until <= time.time() + relay.TIMER_SECONDS + 60:
             return {"ok": False, "error": f"Dark ends within one day, or when {OWNER} ends it."}
-        extended = bool(self.dark)
-        self.dark = {"since": self.dark["since"] if extended else time.time(), "until": until}
+        extended, hid = bool(self.dark), self.gone_dark()
+        self.dark = {"since": self.dark["since"] if extended else time.time(), "until": until, "hold": command == "hold"}
         if self.phone:
-            self.phone.live("state", {"dark": True})
+            self.phone.live("state", {"dark": self.gone_dark()})
         write_private(STATE / "dark.json", self.dark)
-        self.log("dark_on", until=until and round(until), extended=extended)
+        self.log("dark_on", until=until and round(until), extended=extended, hold=self.dark["hold"])
         if self.matt_turn and self.latest_turn in self.pending_turns and self.dark_call == self.latest_turn:
             self.dark_turn = self.latest_turn
-        if not extended:
-            self.show(None, dark=True)  # The overlay hides the swarm at rest; send_font says so after its restart.
-            if (task := self.tasks.get("game events")) and not task.done():
-                task.cancel()  # The game watcher captures nothing while dark.
+        if self.gone_dark() != hid:  # Dark from online or holding hides the swarm; holding from dark shows it again.
+            self.dark_screen(self.gone_dark())
         self.restore_media_duck()
         return {"ok": True, "dark": self.dark, "extended": extended}
 
-    def end_dark(self, reason):
+    def dark_screen(self, dark):
+        """Hide the swarm at rest and stop the game watcher while dark, or show the swarm and start the watcher again."""
+        self.show(None, dark=dark)  # The overlay hides the swarm at rest; send_font says so after its restart.
+        if dark:
+            if (task := self.tasks.get("game events")) and not task.done():
+                task.cancel()  # The game watcher captures nothing while dark.
+        elif self.game and ("game events" not in self.tasks or self.tasks["game events"].done()):
+            self.keep("game events", self.game.watch, optional=True)
+
+    def end_dark(self, reason, brief=False):
         """Come back online: show the swarm, start the game watcher again, and queue every held turn in order, then
-        the one that says Rook is back. They go out by the usual rules, so a call or the owner's absence still holds them."""
-        since, ended = self.dark["since"], time.time()
+        the one that says Rook is back. They go out by the usual rules, so a call or the owner's absence still holds them.
+        With brief, the held news (BATCHED) is returned with (since, ended, hold) instead, for dark_off to tell at once;
+        the rest, such as a thread's show, still queues, and no back turn follows."""
+        since, ended, hold = self.dark["since"], time.time(), self.dark.get("hold", False)
         self.dark = None
         if self.phone:
             self.phone.live("state", {"dark": False})
         (STATE / "dark.json").unlink(missing_ok=True)
-        self.log("dark_off", reason=reason, seconds=round(ended - since), held=len(self.dark_held))
-        self.show(None, dark=False)  # The swarm shows at rest again.
-        if self.game and ("game events" not in self.tasks or self.tasks["game events"].done()):
-            self.keep("game events", self.game.watch, optional=True)
-        self.dark_ended = (since, ended)
-        self.inbox.requeue_first(self.dark_held + [(ended, ("back", ""))])
-        self.dark_held = []
+        self.log("dark_off", reason=reason, seconds=round(ended - since), held=len(self.dark_held), hold=hold,
+                 brief=brief)
+        self.dark_screen(False)
+        held, self.dark_held = self.dark_held, []
+        if brief:
+            # News still queued, such as behind a task timer that runs now, is told too. Timers stay queued.
+            held = sorted(held + self.inbox.take(tuple({entry[1][0] for entry in self.inbox.entries()} - {"timer"})),
+                          key=lambda entry: entry[0])
+            self.dark_ended = None  # A back turn from an earlier dark, held since, is told in this brief too.
+            self.inbox.requeue_first([entry for entry in held if entry[1][0] not in (*BATCHED, "back")])
+            return [entry for entry in held if entry[1][0] in BATCHED], (since, ended, hold)
+        self.dark_ended = (since, ended, hold)
+        self.inbox.requeue_first(held + [(ended, ("back", ""))])
+
+    async def dark_off(self):
+        """relay.py dark off. Run by the turn's own call, it answers with the brief of what was held, settled as a
+        delivered turn is, so that turn tells it and no back turn follows. From outside, the back turn follows."""
+        was = self.dark
+        if not was:
+            return {"ok": True, "was": None}
+        if self.dark_call not in self.pending_turns:
+            self.end_dark("owner")
+            return {"ok": True, "was": was}
+        news, back = self.end_dark("owner", brief=True)
+        news = await self.hold_unrelated(news)
+        items = await self.news_items(news, back[1] - back[0], yielding=False)  # Dark counts as time away.
+        text, told, owed = await self.news_turn(items, back)
+        self.news_told(items, owed)
+        for arrived, item in news:
+            self.inbox.done(arrived, item[0], item[1])
+        self.log("batch", turn=self.latest_turn, items=[{"event": event, "arrived": round(arrived)}
+                                                         for arrived, event, _, _ in items], back=True, brief=True)
+        return {"ok": True, "was": was, "brief": text + (f"\n\n{told}" if told else "")}
 
     def save_timers(self):
         write_private(STATE / "timers.json", {"next_id": self.timer_next, "timers": self.timers})
@@ -6121,7 +6299,7 @@ class Companion:
                     return {"ok": False, "error": "Rook stayed busy for five minutes, so the request was not sent."}
                 window = await self.hyprctl("activewindow") or {}
                 in_game = self.game and window.get("title", "").startswith("World of Warcraft")
-                if self.dark and not DARK_SCREENSHOTS:
+                if self.gone_dark() and not DARK_SCREENSHOTS:
                     label, shots = ("Mode: World of Warcraft. " if in_game else "") + DARK_IMAGES, []
                 elif not image:
                     label, shots = "Images: none. Typed with no image.", []
@@ -6449,7 +6627,7 @@ class Companion:
         self.recording_started.set()
         self.show("listening", level=0.0)
         shots = None if approval_card else self.loop.create_task(
-            self.recording_shots(self.dark and not DARK_SCREENSHOTS))
+            self.recording_shots(self.gone_dark() and not DARK_SCREENSHOTS))
         if trace:
             trace.begin("capture")
             if shots is not None:
@@ -6582,7 +6760,7 @@ class Companion:
             if mode in ("questions", "both"):
                 self.log("listen_after", outcome="skipped", reason="not_a_question")
             return False
-        reason = ("dark" if self.dark else "stop" if self.exit.is_set()
+        reason = ("dark" if self.gone_dark() else "stop" if self.exit.is_set()
                   else "busy" if self.busy_with() or self.turn_lock.locked()
                   else "scene" if self.scene_showing() or self.staged
                   else "speech" if self.voice_texts or self.playing
@@ -7553,19 +7731,39 @@ class Companion:
                 f"{OWNER_START} was recording something for you when you stopped. It was lost before it reached you.")))
 
     async def capture_item(self, kind, summary, source):
-        """Record what needs the owner the moment Rook learns of it. Return the item's id, or None."""
-        item = await self.mail(observe_item, kind, summary, source)
-        return item and item["id"]
+        """Record what needs the owner the moment Rook learns of it, or read the thread's decision that waits for kind
+        "open", as observe_item says. Return the item, or None."""
+        return await self.mail(observe_item, kind, summary, {**source, "listed": self.listed(source)})
 
     def watched_title(self, source):
         """The thread's title in the watch list, or None."""
         return self.watcher.entries.get((source.get("machine"), source.get("thread")), {}).get("title")
 
+    def listed(self, source):
+        """The roster's title for the thread, or None."""
+        roster = getattr(self, "roster", None)  # Stand-ins in the checks may have none.
+        return roster and roster.title(source.get("machine"), source.get("thread"))
+
+    async def answered_by_send(self, key, args):
+        """A send of the owner's own turn landed in a thread: close the decisions it answers, as close_answered says.
+        A handoff answers none: its brief names a work entry, on a line of its own as relay.py writes it or inside the
+        brief's first line as the template does, or relay.py recorded it as a handoff."""
+        message, thread = str(args.get("message") or ""), str(args.get("threadId") or "")
+        if not thread or re.search(r"\bWork \d+ on Rook's list\.", message):
+            return
+        if self.journal and self.recorded("read", (
+                "SELECT 1 FROM sends WHERE client = ? AND tool = 'handoff' AND (key = ? OR thread = ? AND digest = ?)",
+                (self.journal.client, key, thread, journal.digest(message)))):
+            return
+        if closed := await self.mail(close_answered, watch.machine_for(args.get("environmentId")), thread, message):
+            self.log("mailbox_answered", items=closed, thread=thread)
+
     async def note_pending(self, seen):
         """Record one t3_pending_request result. The lock keeps results in the order they came, so a list never
         undoes the words a later read gave."""
         async with self.pending_lock:
-            await self.mail(record_pending, *seen, title=self.watched_title({"machine": seen[1], "thread": seen[2]}))
+            source = {"machine": seen[1], "thread": seen[2]}
+            await self.mail(record_pending, *seen, title=self.watched_title(source), listed=self.listed(source))
 
     def carry(self, ids, ask=None, release=False, notices=(), told=(), checkin=()):
         """Count the mailbox items the turn just submitted carries as offered. ask is the item of a turn that is that
@@ -7638,6 +7836,7 @@ class Companion:
             if event in ("watch", "inbox", "show"):
                 source = await self.mail(focus_source, source) or source
                 source.setdefault("title", self.watched_title(source))
+                source.setdefault("listed", self.listed(source))
             if event not in ("watch", "inbox", "show") or mailbox.related(source, focus):
                 kept.append(entry)
                 continue
@@ -7687,8 +7886,10 @@ class Companion:
             lines.append(relay.settings.render(f"{OWNER_START}'s focus lock is on: ") + what + relay.settings.render(
                 f".{scope} {len(outside)} other {'item waits' if len(outside) == 1 else 'items wait'} outside it. Bring up "
                 f"none of them unless {pn('he asks', 'they ask')} what else waits."))
-        elif self.focus_was:
-            held = [item for item in waiting if not mailbox.related(item, self.focus_was)]
+        elif self.focus_was or any(map(focus_held, waiting)):
+            # A focus that ended, or held finishes still open with no focus, such as after a restart lost focus_was.
+            held = ([item for item in waiting if not mailbox.related(item, self.focus_was)] if self.focus_was else
+                    [item for item in waiting if focus_held(item)])
             later(lambda: setattr(self, "focus_was", None))
             showing = bool(self.shows_held)
             later(self.release_shows)  # Delivery waits for this turn to end, so they come after the account.
@@ -7792,6 +7993,9 @@ class Companion:
         while True:
             arrived, item = await self.inbox.get()
             event, text, *extra = item
+            if self.dark and event == "nudge":  # A nudge is never held: the next quiet moment after dark brings it again.
+                self.inbox.done(arrived, event, text)
+                continue
             if self.dark and event != "timer":  # Held until dark ends; a kept turn stays in its file meanwhile.
                 self.dark_held.append((arrived, item))
                 continue
@@ -7884,6 +8088,8 @@ class Companion:
                 if event == "startup" and self.held_note is None:
                     return False  # The owner's request took the report along.
                 if self.dark and event != "timer":  # A task timer runs while dark; everything else is held.
+                    if event == "nudge":  # A nudge is never held: the next quiet moment after dark brings it again.
+                        return False
                     if event == "startup":
                         self.held_note = None
                     return "dark"
@@ -8100,14 +8306,43 @@ class Companion:
         it speaks once about what still needs the owner, or answers PASS. batch is [(arrived, (event, text, *extra))]. Its
         first entry is the one delivery took from the queue, which deliver() forgets or keeps; this forgets the rest
         once they are handed over. A failed hand-over keeps them all. Return True when the first must stay queued."""
-        rest, items = batch[1:], []
+        rest = batch[1:]
         back = self.dark_ended if any(item[0] == "back" for _, item in batch) else None
-        # A blocked agent's news is read fresh first: a wait that ended meanwhile is dropped, unheard.
-        blocked = [entry for entry in batch if entry[1][0] == "watch" and media.is_blocked_agent(*entry[1][:2], entry[1][2:])]
-        live = await asyncio.gather(*(self.watcher.still_blocked(entry[1][4]) for entry in blocked))
-        if blocked and (not self.idle(quiet=True) or self.speech_gap()):
+        if back:  # Dark counts as time away, so news it held is not old news.
+            away = max(away, time.time() - back[0])
+        items = await self.news_items(batch, away)
+        if items is None:
             self.inbox.requeue_first(rest)
             return "yield"
+        if items or back:
+            text, told, owed = await self.news_turn(items, back)
+            kind = "back" if back and not back[2] else "batch"  # The end of a hold is told as messages that waited.
+            try:
+                await self.submit(text, relay.settings.render(LABELS[kind]), source=kind, note=told,
+                                  inbox_entries=[(a, item[0], item[1]) for a, item in batch])
+            except Exception as exc:  # Nothing was handed over, so every message stays for a later try.
+                self.log("deliver_error", item="batch", error=repr(exc))
+                for entry in rest:
+                    self.loop.call_later(RETRY_SECONDS, self.inbox.requeue, *entry)
+                return True
+            self.news_told(items, owed)
+            self.log("batch", turn=self.latest_turn, items=[{"event": event, "arrived": round(arrived)}
+                                                             for arrived, event, _, _ in items], back=bool(back))
+            if back:
+                self.dark_ended = None
+        for arrived, item in batch:  # deliver() forgets the first again, which changes nothing.
+            self.inbox.done(arrived, item[0], item[1])
+        return False
+
+    async def news_items(self, batch, away=0.0, yielding=True):
+        """The messages of a batch to tell, as (arrived, event, text, extra), what needs the owner first, then oldest
+        first. A blocked agent's news is read fresh first: a wait that ended meanwhile is dropped, unheard, as is watcher
+        news older than WATCH_STALE_SECONDS. With yielding, None when the owner came in during that read."""
+        items = []
+        blocked = [entry for entry in batch if entry[1][0] == "watch" and media.is_blocked_agent(*entry[1][:2], entry[1][2:])]
+        live = await asyncio.gather(*(self.watcher.still_blocked(entry[1][4]) for entry in blocked))
+        if yielding and blocked and (not self.idle(quiet=True) or self.speech_gap()):
+            return None
         ended = {id(entry) for entry, still in zip(blocked, live) if not still}
         # What needs the owner comes first, then the rest, each part oldest first.
         for entry in sorted(batch, key=lambda e: (not watch.needs_owner(e[1][1]), e[0])):
@@ -8123,58 +8358,54 @@ class Companion:
                 extra[1]()
             else:
                 items.append((arrived, event, text, extra))
-        if items or back:
-            now = time.time()
-            count = len(items)
-            body = "\n\n".join(  # Each message passes as it is.
-                f"Message {n} came in at {relay.time_of_day(arrived)}, {relay.span(now - arrived)} "
-                f"ago. {relay.settings.render(LABELS[event])}\n{text}" for n, (arrived, event, text, _) in enumerate(items, 1))
-            if back:
-                span = f"from {relay.time_of_day(back[0])} to {relay.time_of_day(back[1])}"
-                lead = (f"You are back online. You were dark {span}, and nothing came in meanwhile. Say in a few words "
-                        "that you are back and nothing came in." if not items else
-                        f"You are back online. You were dark {span}. {relay.words(count).capitalize()} "
-                        f"message{'s' if count != 1 else ''} came in while you were dark or waited for it, what "
-                        f"needs {OWNER} first, then oldest first. Give {OWNER} one summary: first what needs {pn('him')}, then the "
-                        "updates. Say nothing about what is already settled. When none still matters, say in a few "
-                        f"words that you are back and nothing needs {pn('him')}.")
-            elif all(now - arrived <= BATCH_AFTER_SECONDS for arrived, *_ in items):  # Fresh news that came together.
-                lead = (f"{relay.words(count).capitalize()} messages came in together just now, what needs {OWNER} first. "
-                        f"Give {OWNER} one answer about all of them: first what needs {pn('him')}, then the updates.")
-            else:
-                lead = (f"{relay.words(count).capitalize()} message{'s' if count != 1 else ''} waited until now, what "
-                        f"needs {OWNER} first, then oldest first. Judge each against what happened since it came in, as "
-                        "your instructions say, and " + (
-                            f"tell {OWNER} first about each agent that still waits on {pn('him')}: it still waits, as a "
-                            "fresh read shows." if any(media.is_blocked_agent(event, text, extra) for _, event, text, extra
-                                                       in items) else "answer PASS when none still matters."))
-            owed = await self.owed(offered=True) if back else None
-            # The owed report rides as a note, outside this turn's row, so a cut of this turn cannot tell it twice.
-            told = ("Your report after your last restart was not heard to its end. Give it now, in a few short "
-                    "sentences:\n" + "\n\n".join(part for part in (owed[0], owed[4], *owed[1], *owed[2]) if part)
-                    if owed and owed[3] else None)
-            try:
-                await self.submit(relay.settings.render(lead) + ("\n\n" + body if items else ""),
-                                  relay.settings.render(LABELS["back" if back else "batch"]),
-                                  source="back" if back else "batch", note=told,
-                                  inbox_entries=[(a, item[0], item[1]) for a, item in batch])
-            except Exception as exc:  # Nothing was handed over, so every message stays for a later try.
-                self.log("deliver_error", item="batch", error=repr(exc))
-                for entry in rest:
-                    self.loop.call_later(RETRY_SECONDS, self.inbox.requeue, *entry)
-                return True
-            for _, event, _, extra in items:
-                if event == "watch":
-                    extra[1]()  # Only now is the outcome marked as reported, as for a watcher message alone.
-            ids = item_ids(items)
-            self.carry(ids, ids[0] if len(items) == 1 and ids else None, notices=owed[3] if owed else ())
-            self.log("batch", turn=self.latest_turn, items=[{"event": event, "arrived": round(arrived)}
-                                                             for arrived, event, _, _ in items], back=bool(back))
-            if back:
-                self.dark_ended = None
-        for arrived, item in batch:  # deliver() forgets the first again, which changes nothing.
-            self.inbox.done(arrived, item[0], item[1])
-        return False
+        return items
+
+    async def news_turn(self, items, back):
+        """Return (text, told, owed) for messages that waited: the words that say how to tell them, then each message as
+        it came; the report the owner is still owed, when Rook comes back; and its notices. back is (since, ended, hold)
+        when dark or a hold on updates ended, else None."""
+        now = time.time()
+        count = len(items)
+        body = "\n\n".join(  # Each message passes as it is.
+            f"Message {n} came in at {relay.time_of_day(arrived)}, {relay.span(now - arrived)} "
+            f"ago. {relay.settings.render(LABELS[event])}\n{text}" for n, (arrived, event, text, _) in enumerate(items, 1))
+        if back:
+            span = f"from {relay.time_of_day(back[0])} to {relay.time_of_day(back[1])}"
+            began, was, ok = ((f"You no longer hold updates. You held them {span}", "you held updates", "nothing")
+                              if back[2] else (f"You are back online. You were dark {span}", "you were dark",
+                                               "you are back and nothing"))
+            lead = (f"{began}, and nothing came in meanwhile. Say in a few words that {ok} came in." if not items else
+                    f"{began}. {relay.words(count).capitalize()} "
+                    f"message{'s' if count != 1 else ''} came in while {was} or waited for it, what "
+                    f"needs {OWNER} first, then oldest first. Give {OWNER} one summary: first what needs {pn('him')}, then the "
+                    "updates. Say nothing about what is already settled. When none still matters, say in a few "
+                    f"words that {ok} needs {pn('him')}.")
+        elif all(now - arrived <= BATCH_AFTER_SECONDS for arrived, *_ in items):  # Fresh news that came together.
+            lead = (f"{relay.words(count).capitalize()} messages came in together just now, what needs {OWNER} first. "
+                    f"Give {OWNER} one answer about all of them: first what needs {pn('him')}, then the updates.")
+        else:
+            lead = (f"{relay.words(count).capitalize()} message{'s' if count != 1 else ''} waited until now, what "
+                    f"needs {OWNER} first, then oldest first. Judge each against what happened since it came in, as "
+                    "your instructions say, and " + (
+                        f"tell {OWNER} first about each agent that still waits on {pn('him')}: it still waits, as a "
+                        "fresh read shows." if any(media.is_blocked_agent(event, text, extra) for _, event, text, extra
+                                                   in items) else "answer PASS when none still matters."))
+        owed = await self.owed(offered=True) if back else None
+        # The owed report rides as a note, outside this turn's row, so a cut of this turn cannot tell it twice.
+        told = ("Your report after your last restart was not heard to its end. Give it now, in a few short "
+                "sentences:\n" + "\n\n".join(part for part in (owed[0], owed[4], *owed[1], *owed[2]) if part)
+                if owed and owed[3] else None)
+        return relay.settings.render(lead) + ("\n\n" + body if items else ""), told, owed
+
+    def news_told(self, items, owed):
+        """Once messages that waited were handed over: mark each watcher outcome as reported, and carry their mailbox
+        items and the owed notices with the turn, as for a message alone."""
+        for _, event, _, extra in items:
+            if event == "watch":
+                extra[1]()  # Only now is the outcome marked as reported, as for a watcher message alone.
+        ids = item_ids(items)
+        # Heard to its end, a batch or a dark brief counts one mention of each item, so no nudge repeats it at once.
+        self.carry(ids, ids[0] if len(items) == 1 and ids else None, notices=owed[3] if owed else (), checkin=ids)
 
     async def hand_over(self, event, text, extra, note=None, away=0.0, arrived=None):
         """Submit one unprompted turn. note is the line that says it came in while the owner was away, for this turn only.
@@ -8734,7 +8965,7 @@ class Companion:
                 self.loop.create_task(self.read_mac_helper(self.mac_helper))
         # Delivery starts after the launch, so a turn cannot start a second Claude process.
         self.keep("delivery", self.deliver)
-        if self.game and not self.dark:  # --wow: game events. Dark takes no captures.
+        if self.game and not self.gone_dark():  # --wow: game events. Dark takes no captures.
             self.keep("game events", self.game.watch, optional=True)
         self.keep("thread watcher", self.watcher.run, optional=True)  # Says when delegated threads finish.
         self.keep("thread roster", lambda: watch.keep_roster(self.roster, self.log, self.roster_busy), optional=True)
@@ -11320,7 +11551,131 @@ def check_dark():
         import antigravity_home
         assert "first sentence once in a turn" in antigravity_home.edit(
             Path(__file__).read_text(), antigravity_home.PROMPT, "desktop/rook.py")
+        # The owner's own dark off marks the turn, so its answer gets the brief of what was held.
+        await c.submit("Good morning, I'm up.", source="spoken")
+        woke = c.latest_turn
+        await stream(tool("Bash", "/usr/bin/python /x/desktop/relay.py dark off"), result("Morning."))
+        assert c.dark_call == woke, c.dark_call
+
+    async def held():
+        """What dark and a hold on updates hold, and how each end gives it back."""
+        shown, cancelled = [], []
+
+        async def no_mail(*_args, **_kwargs):
+            return None
+        c = Companion.__new__(Companion)
+        c.__dict__.update(
+            dark=None, dark_held=[], dark_ended=None, dark_call=None, dark_turn=None, matt_turn=True, game=None,
+            pending_turns=set(), latest_turn=None, log=lambda event, **fields: None, mail=no_mail,
+            loop=asyncio.get_running_loop(), inbox=Inbox(STATE / "check-dark-inbox.json"),
+            show=lambda state, **fields: shown.append(fields.get("dark")),
+            tasks={"game events": SimpleNamespace(done=lambda: False, cancel=lambda: cancelled.append(True))})
+
+        async def hold_news(*items):  # Each comes in, and delivery holds it.
+            for item in items:
+                c.inbox.put_nowait(item)
+            delivery = asyncio.create_task(c.deliver())
+            while not c.inbox.empty():
+                await asyncio.sleep(0)
+            delivery.cancel()
+            assert [entry[1] for entry in c.dark_held[-len(items):]] == list(items), c.dark_held
+
+        def queued():
+            return [entry[1][0] for entry in c.inbox.entries()]
+
+        def given(*events):  # Delivery takes them: their kept entries go.
+            for arrived, item in c.inbox.take(events):
+                c.inbox.done(arrived, item[0], item[1])
+
+        def kept():
+            return [entry["event"] for entry in load_inbox_json(STATE / "check-dark-inbox.json")[0]]
+        show = ("show", json.dumps({"path": "/x/cat.png"}))
+        # The owner's own dark off: the held news comes back in its answer, settled, and no back turn follows.
+        assert c.dark_request("on", json.dumps({"until": None}))["ok"] and c.gone_dark()
+        assert shown == [True] and cancelled == [True], (shown, cancelled)
+        await hold_news(("inbox", "The halo build is green.", {"item": "m1"}), show)
+        c.latest_turn, c.pending_turns, c.dark_call = "t1", {"t1"}, "t1"  # The turn's own call, as read_stream sees.
+        answer = await c.dark_off()
+        assert answer["brief"].startswith("You are back online.") and "The halo build is green." in answer["brief"], answer
+        assert queued() == ["show"] and c.dark_ended is None and not c.dark, queued()  # The picture still needs showing.
+        assert kept() == ["show"], kept()  # Told: a restart gives the news no second time.
+        assert c.stamp["ask"] == "m1" and shown[-1] is False, c.stamp
+        given("show")
+        # A dark off with nothing held says so in its brief.
+        c.dark_request("on", json.dumps({"until": None}))
+        assert "nothing came in" in (await c.dark_off())["brief"] and not queued()
+        # News queued behind a task timer that runs now is in the brief too; the timer stays queued.
+        c.dark_request("on", json.dumps({"until": None}))
+        c.inbox.put_nowait(("timer", "Task: water the plants."))
+        c.inbox.put_nowait(("inbox", "The docs thread finished behind the timer."))
+        answer = await c.dark_off()
+        assert "The docs thread finished behind the timer." in answer["brief"] and queued() == ["timer"], answer
+        assert kept() == ["timer"], kept()
+        given("timer")
+        # A watcher finish held through more than WATCH_STALE_SECONDS of dark is no old news: the brief tells it.
+        reported = []
+        c.dark_request("on", json.dumps({"until": None}))
+        c.dark["since"] -= WATCH_STALE_SECONDS + 3600
+        await hold_news(("watch", "The halo thread finished.", time.time() - WATCH_STALE_SECONDS - 600,
+                         lambda: reported.append(True), {}))
+        answer = await c.dark_off()
+        assert "The halo thread finished." in answer["brief"] and reported == [True], answer
+        # Dark that ends by its end time, or a dark off from outside, still queues the held news and one back turn.
+        for reason in ("time", "outside"):
+            c.dark_request("on", json.dumps({"until": time.time() + 60}))
+            await hold_news(("status", f"Note before the {reason} end."))
+            if reason == "time":
+                c.end_dark("time")
+            else:
+                c.dark_call = None
+                assert "brief" not in await c.dark_off()
+            assert queued() == ["status", "back"] and c.dark_ended[2] is False, queued()
+            assert (await c.news_turn([], c.dark_ended))[0].startswith("You are back online."), c.dark_ended
+            given("status", "back")
+            c.dark_ended = None
+        # A hold keeps the swarm, the screenshots and the game watcher, and holds every unprompted turn as dark does.
+        shown[:], cancelled[:] = [], []
+        assert c.dark_request("hold", json.dumps({"until": time.time() + 1800}))["ok"] and c.dark["hold"]
+        assert not c.gone_dark() and shown == [] and cancelled == [], (shown, cancelled)
+        assert load_dark() == c.dark, load_dark()  # dark.json keeps the hold across a restart.
+        await hold_news(("inbox", "The dust thread finished."), show)
+        # Dark while holding hides the swarm, and holding again shows it. The held news stays held.
+        c.dark_request("on", json.dumps({"until": None}))
+        assert c.gone_dark() and shown == [True] and cancelled == [True], shown
+        c.dark_request("hold", json.dumps({"until": None}))
+        assert not c.gone_dark() and shown == [True, False] and len(c.dark_held) == 2, shown
+        # The owner's release gives the brief at once, in hold words.
+        c.dark_call = "t1"
+        answer = await c.dark_off()
+        assert answer["was"]["hold"] and answer["brief"].startswith("You no longer hold updates.") and \
+               "The dust thread finished." in answer["brief"], answer
+        assert queued() == ["show"] and kept() == ["show"], queued()
+        given("show")
+        # A hold that ends by its end time queues one catch-up turn, in hold words.
+        c.dark_request("hold", json.dumps({"until": time.time() + 60}))
+        await hold_news(("inbox", "The voice thread asks a question."))
+        c.end_dark("time")
+        assert queued() == ["inbox", "back"] and c.dark_ended[2] is True and load_dark() is None, queued()
+        assert (await c.news_turn([], c.dark_ended))[0].startswith("You no longer hold updates."), c.dark_ended
+        given("inbox", "back")
+        # A hold keeps the listen window after an answer and a fallback scene reveal; dark stops both.
+        real_mode, renders = relay.listen_after_in_force, []
+        relay.listen_after_in_force = lambda saved: ("both", "check")
+        c.__dict__.update(turn_source="typed", asked=True, exit=asyncio.Event(), busy_with=lambda *a, **k: [],
+                          turn_lock=asyncio.Lock(), scene_showing=lambda: False, staged=None, voice_texts={},
+                          playing=set(), voice_settings={"voice_volume": 0.5}, matt_here=lambda locked: True,
+                          show=lambda state, **fields: renders.append(fields.get("render")))
+        try:
+            for command, kept_on in (("hold", True), ("on", False)):
+                c.dark_request(command, json.dumps({"until": None}))
+                assert c.listen_after_wanted() is kept_on, command
+                c.staged = "scene-1"
+                c.reveal_scene("scene-1", fallback=True)
+                assert renders[-1] == {"reveal": "scene-1", **({} if kept_on else {"drop": True})}, (command, renders)
+        finally:
+            relay.listen_after_in_force = real_mode
     asyncio.run(run())
+    asyncio.run(held())
     print("Dark turn speech: all checks passed.")
 
 
@@ -11462,6 +11817,12 @@ def check_speech():
                 old_text = " ".join(m["text"] for _, m in old_speaks)
                 new_text = " ".join(m["text"] for _, m in new_speaks)
                 assert new_text == old_text, (name, mode, new_text, old_text)
+                # The streamed first sentence goes alone; its continuation is marked packed, so the medium voice packs
+                # it from its own first sentence. An unsplit answer sends no mark.
+                if not steps:
+                    packs = [bool(m.get("packed")) for _, m in new_speaks]
+                    assert packs == [False] + [True] * (len(packs) - 1) or not packs, (name, mode, packs)
+                    assert not any(m.get("packed") for _, m in old_speaks), (name, mode, old_speaks)
                 if name in ("pass_bare", "pass_dot", "pass_ellipsis", "pass_md", "pass_step", "pass_para"):
                     assert new_speaks == [] and old_speaks == [], (name, mode, new_speaks)
                 elif name == "pass_para_spoken":
@@ -12730,6 +13091,13 @@ def check_mailbox():
     # A held item saved with a name before owner tokens still counts as held, and so does a token one.
     assert is_held("Held while Test Owner focused on another track.\nDone.") and is_held(f"{HELD}\nDone.")
     assert not is_held("Done.")
+    # A due check-in carries each item's detail inline up to INLINE_DETAIL_LIMIT, and a longer one names show.
+    base = {"kind": "reminder", "state": "open", "created": 0, "checkin_count": 0, "summary": "Call the vet"}
+    short = checkin_line([{**base, "id": "r1", "detail": "Notes: ~/.config/rook/files/vet.md"}], 0, 60)
+    assert "Call the vet [id r1] Detail: Notes: ~/.config/rook/files/vet.md" in short, short
+    long = checkin_line([{**base, "id": "r2", "detail": "word " * 400}], 0, 60)
+    assert "(show r2 has the rest)" in long and len(long) < len(short) + mailbox.INLINE_DETAIL_LIMIT + 50, long
+    assert "Detail:" not in checkin_line([{**base, "id": "r3", "detail": ""}], 0, 60)
     import agent_inbox
     import io
     import contextlib
@@ -13132,7 +13500,8 @@ def check_mailbox():
             raise AssertionError("A permission must refuse an answer.")
         except mailbox.Refused:
             pass
-        # A watcher poll that beats the tell's run lookup files the tell's question, not a second one.
+        # A watcher poll that beats the tell's run lookup files the tell's question, not a second one. The tell's item
+        # then covers that run, so a later read of it is a repeat too.
         thread("t-w")
         c.watcher.add("t-w", "oak", "t-w", 1, "started")
         await c.request("tell t-w", "Built it.\nDecision needed: Keep the beta flag?")
@@ -13141,7 +13510,7 @@ def check_mailbox():
         thread("t-w", status="completed", words="For Rook: built it.\nDecision needed: Keep the beta flag?")
         await c.watcher.poll()
         decisions = [item for item in mine("t-w") if item["kind"] == "decision"]
-        assert len(decisions) == 1 and not decisions[0]["run"], decisions
+        assert len(decisions) == 1 and decisions[0]["run"] == "run:thread:t-w:ordinal:1", decisions
         # A project focus lets through the news of that project's threads, the project read from the work list.
         with work.changing(STATE / "work.json") as data:
             for tid in ("t-rk", "t-rk2"):
@@ -13453,7 +13822,7 @@ def check_mailbox():
         c = companion()
         with work.changing(STATE / "work.json") as data:
             work.add(data, {"wish": "fix the export rounding", "project": "acme", "thread": "t-ex",
-                            "title": "Export rounding"}, "rook", time.time())
+                            "title": "Export rounding", "state": "running"}, "rook", time.time())
         report = ("Rounding now uses cents.\nTested: the export suite.\nNot tested: the PDF export.\n"
                   "Links: https://example.com/pr/7\nDecision needed: Ship it tonight?")
         # (a) A decision from a tell: the work entry names the thread, and the report and the wish are the detail.
@@ -13767,6 +14136,10 @@ def check_mailbox():
         await agent(tool("cl0", "Bash", {"command": "/x/desktop/relay.py mailbox list"}, "Nothing."),
                     tool("cl1", "Bash", {"command": "/x/desktop/relay.py mailbox snooze mb-x --until 2h"}, "Failed.", True))
         assert c.flow_closed_at < clock[0]  # A read or a failed call closes nothing.
+        c.matt_turn = False  # Rook's own turn, such as the nudge: its call closes no flow of the owner's.
+        await agent(tool("cl2a", "Bash", {"command": "/x/desktop/relay.py mailbox snooze mb-x --until 2h"}, "Snoozed."))
+        assert c.flow_closed_at < clock[0] and not c.closing_calls
+        c.matt_turn = True  # The owner's own reply to the nudge runs it.
         await agent(tool("cl2", "Bash", {"command": "/x/desktop/relay.py mailbox snooze mb-x --until 2h"}, "Snoozed."))
         assert c.flow_closed_at == clock[0] and not c.closing_calls
         c.spoke_at = clock[0] - NUDGE_SPEECH_SECONDS + 5
@@ -13854,6 +14227,198 @@ def check_mailbox():
         await agent(result("A newer Rook is ready. Shall I install it?\n\nDetails."))
         await hear()
         assert mailbox.get(rem_up["id"])["state"] == "done", mailbox.get(rem_up["id"])
+
+        # 18. Agent replies: whatever form an ask takes, each thread has one mailbox item for what waits on the owner.
+        for item in mailbox.items(("open", "snoozed")):
+            mailbox.done(item["id"])
+        mailbox.focus_clear()
+        clock[0] = start + 3600 * 60
+        c = companion()
+        c.watcher.entries.clear()  # The threads of earlier scenarios are not part of this one.
+
+        def decisions(tid, states=("open", "snoozed")):
+            return [item for item in mine(tid, states) if item["kind"] == "decision"]
+
+        def told():  # The tell's message, taken from the queue as delivery would.
+            arrived, item = c.inbox.get_nowait()
+            c.inbox.done(arrived, item[0], item[1])
+            return item
+
+        def send(uid, tid, message):
+            return tool(uid, "mcp__t3__t3_thread_send", {"threadId": tid, "message": message, "clientRequestId": uid},
+                        json.dumps({"messageId": f"m-{uid}", "delivery": "started", "threadId": tid}))
+        # (a) A tell that asks the owner to decide files exactly one item, and leads as a decision.
+        await c.request("tell t-ar", "The spec is drafted.\nDecision needed: Confirm the starter templates scope?")
+        item = told()
+        ar = decisions("t-ar")
+        assert len(ar) == 1 and item[1].startswith(f"{watch.DECISION}Confirm the starter templates scope?\n"), item
+        assert item[2]["blocked"] and item[2]["item"] == ar[0]["id"], item
+        # (b) Today's lost go-ahead: later tells ask in plain prose. Each joins the thread's one item, newest first.
+        go = "Let me know whenever you want me to hand the updated spec off to Tech."
+        await c.request("tell t-ar", f"The spec is updated. {go}")
+        item = told()
+        ar = decisions("t-ar")
+        assert len(ar) == 1 and ar[0]["summary"] == f"Thread t-ar: {go} (+1 earlier)", ar
+        assert ar[0]["detail"].startswith(f"{mailbox.ASKS_HEAD}\n- Thread t-ar: {go}\n- Thread t-ar: Confirm"), ar
+        assert not item[1].startswith(watch.DECISION) and not item[2].get("blocked") and item[2]["item"] == ar[0]["id"]
+        await c.request("tell t-ar", f"Still ready. {go}")  # The same ask again: a repeat, which names the item.
+        item = told()
+        assert decisions("t-ar") == [{**ar[0], **{k: decisions("t-ar")[0][k] for k in ("detail", "updated",
+                                                                                       "observed_at")}}], decisions("t-ar")
+        assert f"Its decision still waits in the mailbox as [id {ar[0]['id']}]: Thread t-ar: {go}" in item[1], item
+        # (c) mailbox list --sync shows it, though sync reads only questions, waits and pull requests live.
+        empty = ({"threads": [], "work": [], "pull_requests": [], "errors": []},
+                 {"all_threads": [], "failed_sources": {}, "unreachable_machines": set()})
+        real_gather, agent_inbox.gather_for_sync = agent_inbox.gather_for_sync, lambda **kw: empty
+        try:
+            with contextlib.redirect_stdout(out := io.StringIO()):
+                relay.mailbox_command(["list", "--sync"])
+        finally:
+            agent_inbox.gather_for_sync = real_gather
+        assert f"hand the updated spec off to Tech. (+1 earlier) [id {ar[0]['id']}]" in out.getvalue(), out.getvalue()
+        # (d) A watcher finish whose prose asks a question files one item, read once per run, never as a queue jump.
+        thread("t-wp", status="completed", title="Importer", words="For Rook: the importer is done. Should I also "
+               "migrate the old rows?")
+        c.watcher.add("t-wp", "oak", "Importer", 1, "started")
+        await c.watcher.poll()
+        await c.watcher.poll()
+        arrived, news = c.inbox.get_nowait()
+        wp = decisions("t-wp")
+        assert len(wp) == 1 and wp[0]["summary"] == "Importer: Should I also migrate the old rows?", wp
+        assert not news[1].startswith(watch.DECISION) and not news[4]["blocked"] and news[4]["item"] == wp[0]["id"]
+        assert c.inbox.empty()
+        news[3]()
+        c.inbox.done(arrived, news[0], news[1])
+        # (e) The owner's own send settles what the owner heard: on that thread and its children. A handoff, a send
+        # before the owner heard it, and Rook's own send settle nothing.
+        child = mailbox.observe("decision", "Child: Use the v2 schema?", machine="oak", thread="t-arc",
+                                parent_thread="t-ar")
+        await c.submit("Tell the architect yes.", source="spoken")
+        await agent(send("s0", "t-ar", "Yes, hand it off."), result("Sent."))
+        await hear()
+        assert decisions("t-ar")[0]["state"] == "open"  # Not heard yet: the owner may answer something else.
+        for heard in (ar[0], child):
+            mailbox.mark_asked(heard["id"])
+        await c.submit("Hand it off.", source="spoken")
+        await agent(send("s1", "t-ar", "From Rook. Work 7 on Rook's list. Hand the spec off."), result("Sent."))
+        await hear()
+        c.matt_turn = False
+        await agent(send("s2", "t-ar", "Rook checks in on the spec."))
+        assert decisions("t-ar")[0]["state"] == "open" and mailbox.get(child["id"])["state"] == "open"
+        await c.submit("Yes, go ahead.", source="spoken")
+        await agent(send("s3", "t-ar", "Yes, hand the updated spec off to Tech.\n\nContext from Rook."), result("Sent."))
+        await hear()
+        for heard in (ar[0], child):
+            settled = mailbox.get(heard["id"])
+            assert settled["state"] == "answered" and settled["answer"] == "Yes, hand the updated spec off to Tech.", settled
+        assert ("mailbox_answered", {"items": sorted([ar[0]["id"], child["id"]]), "thread": "t-ar"}) in [
+            (event, {**fields, "items": sorted(fields["items"])}) for event, fields in rows if event == "mailbox_answered"]
+        c.watcher.entries.clear()  # The sends watch t-ar, which the fake T3 does not hold.
+        # (f) A snoozed item takes a new ask quietly: it stays snoozed, nothing leads, and no nudge goes until it wakes.
+        mailbox.snooze(wp[0]["id"], until=clock[0] + 3600)
+        c.roster.put({"orchestrator": "t3", "machine": "oak", "id": "t-wp", "title": "Importer"})  # It names the thread.
+        await c.request("tell t-wp", "Also done.\nDecision needed: Drop the old table too?")
+        item = told()
+        stacked = mailbox.get(wp[0]["id"])
+        assert stacked["state"] == "snoozed" and stacked["snoozed_until"] == clock[0] + 3600, stacked
+        assert stacked["summary"] == "Importer: Drop the old table too? (+1 earlier)", stacked
+        assert not item[1].startswith(watch.DECISION) and "item" not in item[2] and not item[2].get("blocked"), item
+        assert f"Its decision waits snoozed in the mailbox as [id {wp[0]['id']}]. Leave it out" in item[1], item
+        clock[0] += 40 * 60
+        assert (nudged := await c.nudge()) is None, (nudged, mailbox.items(("open",)))
+        clock[0] += 40 * 60  # Past its snooze and its first wait: it surfaces once, every ask newest first.
+        assert await c.nudge() == wp[0]["id"]
+        arrived, nudged = c.inbox.get_nowait()
+        assert "Importer: Drop the old table too? (+1 earlier) [id" in nudged[1] and " | " not in nudged[1], nudged
+        assert "Detail: Open asks, newest first: - Importer: Drop the old table too? - Importer: Should I" in nudged[1]
+        mailbox.done(wp[0]["id"])
+        # (g) A focus lock holds an unrelated decision quietly, across a restart, until the focus ends.
+        mailbox.focus_set([("oak", "t-main")], topic="the website")
+        delivery = asyncio.create_task(c.deliver(), name="deliver")
+        before = len(sent)
+        await c.request("tell t-side", "Built the side task.\nDecision needed: Merge the side task?")
+        await until(lambda: c.inbox.empty() and not c.delivering)
+        side = decisions("t-side")
+        assert len(sent) == before and len(side) == 1 and side[0]["state"] == "open", sent[before:]
+        clock[0] += 60 * 60
+        assert await c.nudge() is None  # Due, but outside the focus.
+        mailbox.focus_clear()
+        await c.submit("What else is there?", source="spoken")
+        assert "focus lock has ended" in sent[-1] and "Merge the side task?" in sent[-1], sent[-1]
+        await agent(result("The side task asks whether to merge.\n\nDetails."))
+        await hear()
+        delivery.cancel()
+        mailbox.done(side[0]["id"])
+        mailbox.focus_set([("oak", "t-main")], topic="the website")
+        await c.request("tell t-side2", "Built another.\nDecision needed: Merge it too?")
+        told()
+        c = companion()  # A restart forgets which focus held it: the nudge brings it once the focus ends.
+        clock[0] += 60 * 60
+        side2 = decisions("t-side2")[0]
+        assert await c.nudge() is None
+        mailbox.focus_clear()
+        assert await c.nudge() == side2["id"]
+        c.inbox.get_nowait()
+        mailbox.done(side2["id"])
+        # (h) Dark and a hold on updates keep the items and drop a queued nudge. The brief tells them, and counts one
+        # mention of each, so no nudge repeats them right after.
+        for command in ("on", "hold"):
+            assert c.dark_request(command, json.dumps({"until": None}))["ok"]
+            delivery = asyncio.create_task(c.deliver(), name="deliver")
+            c.inbox.put_nowait(("nudge", "A stale nudge.", {"item": side2["id"]}))
+            await c.request(f"tell t-{command}1", "Done one.\nDecision needed: Ship one?")
+            await c.request(f"tell t-{command}2", "Done two. Should I ship two as well?")
+            await until(lambda: c.inbox.empty() and len(c.dark_held) == 2)
+            assert [entry[1][0] for entry in c.dark_held] == ["inbox", "inbox"], c.dark_held  # The nudge is gone.
+            held_items = decisions(f"t-{command}1") + decisions(f"t-{command}2")
+            assert len(held_items) == 2 and await c.nudge() is None
+            await c.submit("I'm back. What's new?", source="spoken")
+            c.dark_call = c.latest_turn
+            answer = await c.dark_off()
+            assert "Ship one?" in answer["brief"] and "ship two as well?" in answer["brief"], answer
+            await agent(result("Two things need you: ship one, and ship two.\n\nDetails."))
+            await hear()
+            delivery.cancel()
+            assert all(mailbox.get(item["id"])["checkin_count"] == 1 for item in held_items), held_items
+            clock[0] += 20 * 60  # Past a decision's first wait, before its next.
+            assert await c.nudge() is None and c.inbox.empty()
+            for item in held_items:
+                mailbox.done(item["id"])
+        # (i) A build thread and a Herdr agent are named and settled as T3 threads are. The build thread's own name
+        # wins over its title, and an old finished wish is never a new decision's.
+        relay.BUILD_THREADS = {"fable": "t-fab"}
+        try:
+            c.roster.put({"orchestrator": "t3", "machine": "oak", "id": "t-fab", "title": "Some title"})
+            with work.changing(STATE / "work.json") as data:
+                work.add(data, {"wish": "an old wish", "thread": "t-fab", "state": "done"}, "rook", time.time())
+            await c.request("tell t-fab", "Merged the branch. Want me to deploy it too?")
+            told()
+            fab = decisions("t-fab")
+            assert len(fab) == 1 and fab[0]["summary"] == "The Fable build thread: Want me to deploy it too?", fab
+            assert "old wish" not in fab[0]["detail"], fab
+            mailbox.mark_asked(fab[0]["id"])
+            await c.submit("Yes, deploy it.", source="spoken")
+            await agent(send("s4", "t-fab", "Yes, deploy it."), result("Sent."))
+            await hear()
+            assert mailbox.get(fab[0]["id"])["state"] == "answered"
+        finally:
+            relay.BUILD_THREADS = {}
+        c.watcher.entries.clear()
+        herdr_seen = {"agent_status": "blocked", "state_change_seq": 8}
+
+        async def herdr_get(_machine, *_args):
+            return {"agent": {"agent": "claude", **herdr_seen}}, None
+        c.watcher.herdr = herdr_get
+        c.watcher.herdr_screen = lambda _machine, _agent, blocked=False: asyncio.sleep(0, ("Allow it?\n1. Yes", None))
+        agent_id = watch.herdr_thread(None, "site")
+        c.watcher.add(agent_id, "oak", "site", 7)
+        await c.watcher.poll()
+        waits = mine(agent_id)
+        assert [item["summary"] for item in waits] == ["site has a question or an approval waiting in Herdr."], waits
+        c.inbox.get_nowait()
+        herdr_seen.update(agent_status="working", state_change_seq=9)
+        clock[0] += 60 * 60
+        assert await c.nudge() is None and mine(agent_id) == []  # The fresh read found it over, and closed it.
     c = None
     # The check's threads live on "oak": with no machines.json, this host is "oak" whatever its real name is.
     real_host, socket.gethostname = socket.gethostname, lambda: "oak"
@@ -16328,6 +16893,340 @@ def check_phone():
         assert len(agent.phone_words) >= (8 if browser_ran else 5) and any("speak" in line for line in spoken)
         leaks = [line for line in spoken for words in agent.phone_words if words in line]
         assert not leaks, leaks
+
+        # Thin clients (docs/thin-clients.md): a device on the LAN registers a surface, and its request carries its
+        # focused window and the images it sent. 127.0.0.2 stands in for the LAN address and 127.0.0.3 for the device.
+        free = socket.socket()
+        free.bind(("127.0.0.2", 0))
+        lan_port = free.getsockname()[1]
+        free.close()
+
+        async def start_lan(port=0):
+            """A start with the LAN listener on, as ROOK_PHONE_LISTEN turns it on."""
+            os.environ.update(ROOK_PHONE_LISTEN="127.0.0.2", ROOK_PHONE_PORT=str(lan_port))
+            try:
+                started = await start(agent, port=port)
+            finally:
+                del os.environ["ROOK_PHONE_LISTEN"], os.environ["ROOK_PHONE_PORT"]
+            await report(started, agent)
+            return started
+
+        # A LAN setting that is not an IPv4 address and a port turns the LAN listener off, never the phone server.
+        for address, port_text in (("::", ""), ("tablet.local", ""), ("127.0.0.2", "0"), ("127.0.0.2", "x"),
+                                   ("127.0.0.2", "65536")):
+            os.environ.update(ROOK_PHONE_LISTEN=address, ROOK_PHONE_PORT=port_text)
+            try:
+                assert session.lan_listen() == {}, (address, port_text)
+            finally:
+                del os.environ["ROOK_PHONE_LISTEN"], os.environ["ROOK_PHONE_PORT"]
+        c = await start_lan()
+        lan = f"127.0.0.2:{lan_port}"
+
+        async def lan_http(method, path, body=None, cookie=None, headers=()):
+            """One request over the LAN listener, from the device's own address."""
+            reader, writer = await asyncio.open_connection("127.0.0.2", lan_port, local_addr=("127.0.0.3", 0))
+            data = body if isinstance(body, bytes) else b"" if body is None else json.dumps(body).encode()
+            head = [f"{method} {path} HTTP/1.1", f"Host: {lan}", *headers]
+            if body is not None:
+                head += [f"Content-Length: {len(data)}", f"Origin: http://{lan}"]
+                head += [] if isinstance(body, bytes) else ["Content-Type: application/json"]
+            if cookie:
+                head.append(f"Cookie: rook_device={cookie}")
+            writer.write(("\r\n".join(head) + "\r\n\r\n").encode() + data)
+            await writer.drain()
+            raw = await asyncio.wait_for(reader.read(), 5)
+            writer.close()
+            top, _, payload = raw.partition(b"\r\n\r\n")
+            return int(top.split()[1]), json.loads(payload) if payload.strip() else None, re.findall(
+                rb"rook_device=([^;]+)", top)
+
+        surface_token, asked = "s" * 40, []
+
+        async def device_surface(reader, writer):
+            """The device's surface, as a thin client serves it."""
+            top = (await reader.readuntil(b"\r\n\r\n")).decode()
+            lines = top.split("\r\n")
+            heard = {k.lower(): v.strip() for k, _, v in (line.partition(":") for line in lines[1:] if line)}
+            body = await reader.readexactly(int(heard.get("content-length", "0")))
+            path = lines[0].split(" ")[1].split("?")[0]
+            asked.append((path, heard.get("authorization"), body))
+            payload, kind = b'{"ok":true}', "application/json"
+            if heard.get("authorization") != f"Bearer {surface_token}":
+                status = 401
+            elif path == "/window":
+                status, payload = 200, b'{"app":"Notes","title":"Shopping list","width":1280,"height":800}'
+            elif path == "/capture":
+                status, payload, kind = 200, b"\xff\xd8\xff\xe0the device's window", "image/jpeg"
+            else:
+                status = 200
+            writer.write(f"HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {len(payload)}\r\n"
+                         "Connection: close\r\n\r\n".encode() + payload)
+            await writer.drain()
+            writer.close()
+        surface_server = await asyncio.start_server(device_surface, "127.0.0.3", 0)
+        surface_port = surface_server.sockets[0].getsockname()[1]
+        try:
+            status, data, cookies = await lan_http("POST", "/pair", {"code": pairing_code(), "name": "Tablet"})
+            assert status == 200 and cookies, (status, data)
+            tablet, tablet_id = cookies[0].decode(), data["device"]["id"]
+            status, snap, _ = await lan_http("GET", "/snapshot", cookie=tablet)
+            assert status == 200 and snap["protocol"] == 4, snap.get("protocol")
+            for bad in ({"port": surface_port, "token": "short", "abilities": ["window"]},
+                        {"port": 0, "token": surface_token, "abilities": ["window"]},
+                        {"port": surface_port, "token": surface_token, "abilities": "window"}):
+                status, data, _ = await lan_http("POST", "/command", {"id": "s-bad", "kind": "surface", **bad}, tablet)
+                assert status == 400 and data["ok"] is False, (bad, status, data)
+            register = {"id": "s-1", "kind": "surface", "port": surface_port, "token": surface_token,
+                        "abilities": ["window", "capture", "type", "teleport"]}
+            status, data, _ = await lan_http("POST", "/command", register, tablet)
+            assert status == 200 and data == {"ok": True, "surface": {"abilities": ["window", "capture", "type"],
+                                                                      "reachable": True}}, data
+            status, data, _ = await lan_http("POST", "/command", {**register, "id": "s-2"}, tablet)  # Again: replaced.
+            assert status == 200 and len(c.phone.surfaces()) == 1, data
+            found = c.phone.surface(tablet_id)
+            assert found and found.base == f"http://127.0.0.3:{surface_port}" and surface_token not in repr(found)
+            assert surface_token not in json.dumps([fields for _, fields in logged], default=str)
+
+            # A device paired over loopback, as through tailscale serve, registers but stays idle: its address there
+            # is the proxy's, never its own.
+            phone_cookie, phone_id = await pair(c, "Pixel")
+            status, data, _ = await http(c, "POST", "/command", {**register, "id": "s-3"}, phone_cookie)
+            assert status == 200 and data["surface"]["reachable"] is False and c.phone.surface(phone_id) is None
+
+            # The device's request: its focused window, then the photo it sent, once for the same bytes sent twice.
+            photo = b"\xff\xd8\xff\xe0a photo of a page"
+
+            async def send_photo(command, data=photo, label="a photo"):
+                status, answer, _ = await lan_http("POST", "/image", data, tablet, headers=(
+                    "Content-Type: image/jpeg", f"X-Rook-Command: {command}", f"X-Rook-Image-Label: {label}"))
+                assert status == 200 and answer["ok"], (status, answer)
+
+            for _ in range(2):
+                await send_photo("c-tablet")
+            handed = []
+            real_turn = c.harness.turn
+            c.harness.turn = lambda *args: (handed.append(list(args[4])), real_turn(*args))[1]
+            agent.held = True
+            # A request that names more images than Rook holds is refused before it is admitted: the device sends
+            # them again first. Nothing reached the agent or the record.
+            turns_before = len(agent.turns)
+            status, sent, _ = await lan_http("POST", "/command", {"id": "c-tablet", "kind": "ask", "images": 2,
+                                                                    "text": "What is this?"}, tablet)
+            assert (status, sent["error"]) == (409, session.IMAGES_MISSING) and len(agent.turns) == turns_before, sent
+            assert not c.journal.read("SELECT count(*) FROM commands WHERE id = 'c-tablet'")[0][0]
+            for bad in (True, -1, "1"):
+                status, sent, _ = await lan_http("POST", "/command", {"id": "c-tablet", "kind": "ask", "images": bad,
+                                                                        "text": "What is this?"}, tablet)
+                assert status == 400, (bad, sent)
+            assert not c.phone.images, "a refused request kept the images it held"
+            await send_photo("c-tablet")  # As the device does after a refusal: every image again.
+            status, sent, _ = await lan_http("POST", "/command", {"id": "c-tablet", "kind": "ask", "images": 1,
+                                                                    "text": "What is this?"}, tablet)
+            assert status == 200, sent
+            await until(lambda: agent.turns[-1][0] == sent["turn"], why="The tablet's request never went out.")
+            first = agent.turns[-1][1].split("\n")[0]
+            assert first == relay.settings.render(
+                f"Images: 1 is the focused window on the Tablet (Notes: Shopping list). 2 is a photo {OWNER} sent from "
+                f"the Tablet. {OWNER_START} typed this on {pn('his')} Tablet."), first
+            assert handed[-1] == [b"\xff\xd8\xff\xe0the device's window", photo], handed[-1]
+            assert not c.phone.images and not c.phone.pinned, "a claimed image stays in memory"
+
+            # While the device's turn runs, relay.py surface reaches that device's surface, and checks the text first.
+            assert await c.request("surface type", "Thanks, on my way!") == {
+                "ok": True, "status": 200, "device": "Tablet", "error": None}
+            assert asked[-1][0] == "/type" and json.loads(asked[-1][2]) == {"text": "Thanks, on my way!",
+                                                                         "approved": True}
+            assert (await c.request("surface type", "x" * 5000))["ok"] is True  # How long is the device's own rule.
+            assert json.loads(asked[-1][2])["text"] == "x" * 5000
+            typed = len(asked)
+            for text in ("two\nlines", "a\x1bb", ""):  # A newline or a control key would act in the window.
+                answer = await c.request("surface type", text)
+                assert answer["ok"] is False and answer["device"] is None and len(asked) == typed, answer
+            answer = await c.request("surface note", "Hello.")  # This surface takes no notes.
+            assert answer["ok"] is False and answer["device"] is None and len(asked) == typed, answer
+            assert (await c.request("surface window", ""))["window"]["title"] == "Shopping list"
+            assert c.turn_clients == {sent["turn"]: tablet_id}
+            agent.held = False
+            agent.answer()
+            await until(lambda: not c.pending_turns)
+            assert not c.turn_clients, c.turn_clients  # An answered turn's device is no longer in use.
+            answer = await c.request("surface type", "Thanks!")  # No device's turn runs: no target.
+            assert answer["ok"] is False and answer["device"] is None and answer["error"], answer
+            assert "on my way" not in json.dumps([fields for _, fields in logged], default=str)  # Typed text: unlogged.
+            # A Stop ends the device's turn, and with it the device in use.
+            agent.held = True
+            await send_photo("c-stop")
+            status, sent, _ = await lan_http("POST", "/command", {"id": "c-stop", "kind": "ask", "images": 1,
+                                                                    "text": "Stop me."}, tablet)
+            await until(lambda: c.turn_clients.get(sent["turn"]) == tablet_id)
+            c.interrupt()
+            assert not c.turn_clients and (await c.request("surface type", "late"))["device"] is None
+            agent.held = False
+
+            # A retry of a photo starts its time again: sent near the end of its time, it is still there after it
+            # (ImageAttach model, TTL counterexample).
+            await send_photo("c-retry")
+            c.phone.images[(tablet_id, "c-retry")][0]["at"] = time.monotonic() - session.IMAGE_SECONDS + 0.3
+            await send_photo("c-retry")
+            await asyncio.sleep(0.4)
+            c.phone.prune_images()
+            assert len(c.phone.images.get((tablet_id, "c-retry"), [])) == 1, "a photo sent again was dropped"
+            # A request that waits for its turn keeps its images counted against the device, and unpruned.
+            agent.held = True
+            await c.submit("Hold the turn for the tablet.", source="typed")
+            status, sent, _ = await lan_http("POST", "/command", {"id": "c-retry", "kind": "ask", "images": 1,
+                                                                    "text": "And now?"}, tablet)
+            assert status == 200, sent
+            await asyncio.sleep(0.3)
+            assert (tablet_id, "c-retry") in c.phone.pinned and c.phone.images[(tablet_id, "c-retry")]
+            c.phone.images[(tablet_id, "c-retry")][0]["at"] -= session.IMAGE_SECONDS
+            c.phone.prune_images()
+            assert c.phone.images[(tablet_id, "c-retry")], "a waiting request's image was pruned"
+            agent.held = False
+            agent.answer()
+            await until(lambda: agent.turns[-1][0] == sent["turn"], why="The waiting request never went out.")
+            await until(lambda: not c.pending_turns)
+            assert handed[-1][-1] == photo and not c.phone.images and not c.phone.pinned, handed[-1]
+
+            # A recording whose words come out empty, or fail, lets its photo go at once.
+            real_transcribe = c.transcribe_file
+            for words in ("", None):
+                async def heard(path, content_type=None, words=words):
+                    return words
+                c.transcribe_file = heard
+                command = f"a-{'empty' if words == '' else 'failed'}"
+                await send_photo(command)
+                status, sent, _ = await lan_http("POST", "/audio", b"\x1a\x45\xdf\xa3 not really webm", tablet, headers=(
+                    "Content-Type: audio/webm", f"X-Rook-Command: {command}", "X-Rook-Images: 1"))
+                assert status == 200, sent
+                await until(lambda: (tablet_id, command) not in c.phone.images, why="A failed recording kept its photo.")
+                assert not c.phone.pinned
+                flush(c)
+            c.transcribe_file = real_transcribe
+
+            # With screenshots off, a device's images are dropped, and the line says so.
+            settings(screenshots="off")
+            await send_photo("c-settings")
+            status, sent, _ = await lan_http("POST", "/command", {"id": "c-settings", "kind": "ask", "images": 1,
+                                                                    "text": "And this?"}, tablet)
+            await until(lambda: agent.turns[-1][0] == sent["turn"])
+            await until(lambda: not c.pending_turns)
+            first = agent.turns[-1][1].split("\n")[0]
+            assert first.startswith("Images: none. Screenshots are off") and relay.settings.render(
+                f"{OWNER_START} sent 1 image, dropped since screenshots are off in Rook's settings.") in first, first
+            assert handed[-1] == [], handed[-1]
+            settings()
+
+            # The same photo attached twice is kept once. Its request is refused once, which clears its images; the
+            # device sends both again, each upload counts, and the request goes with the photo (ImageAttach model,
+            # duplicate counterexample).
+            for _ in range(2):
+                await send_photo("c-twice")
+            ask_twice = {"id": "c-twice", "kind": "ask", "images": 2, "text": "Twice the same?"}
+            status, sent, _ = await lan_http("POST", "/command", ask_twice, tablet)
+            assert (status, sent["error"]) == (409, session.IMAGES_MISSING) and not c.phone.images, sent
+            for _ in range(2):
+                await send_photo("c-twice")
+            status, sent, _ = await lan_http("POST", "/command", ask_twice, tablet)
+            assert status == 200, sent
+            await until(lambda: agent.turns[-1][0] == sent["turn"])
+            await until(lambda: not c.pending_turns)
+            assert handed[-1][-1] == photo and handed[-1].count(photo) == 1, handed[-1]
+            # A photo really missing is still refused, after that first refusal too, until every one is sent again.
+            other = b"\xff\xd8\xff\xe0another page"
+            await send_photo("c-missing")
+            ask_missing = {"id": "c-missing", "kind": "ask", "images": 2, "text": "Both pages?"}
+            for _ in range(2):
+                status, sent, _ = await lan_http("POST", "/command", ask_missing, tablet)
+                assert (status, sent["error"]) == (409, session.IMAGES_MISSING), sent
+                await send_photo("c-missing")  # The one page again, and not the other.
+            await send_photo("c-missing", data=other)
+            status, sent, _ = await lan_http("POST", "/command", ask_missing, tablet)
+            assert status == 200, sent
+            await until(lambda: agent.turns[-1][0] == sent["turn"])
+            await until(lambda: not c.pending_turns)
+            assert handed[-1][-2:] == [photo, other], handed[-1]
+
+            # Holding updates keeps the screenshots: the device's window and its photo go with the request.
+            c.dark = {"since": time.time(), "until": None, "hold": True}
+            await send_photo("c-hold")
+            status, sent, _ = await lan_http("POST", "/command", {"id": "c-hold", "kind": "ask", "images": 1,
+                                                                    "text": "And while I hold?"}, tablet)
+            await until(lambda: agent.turns[-1][0] == sent["turn"])
+            await until(lambda: not c.pending_turns)
+            assert handed[-1] == [b"\xff\xd8\xff\xe0the device's window", photo], handed[-1]
+            assert not c.dark_held, c.dark_held
+            # Dark: the photo the owner attached goes with the question at once, as the owner's own words are answered
+            # while dark. Nothing on the device is read or captured, and nothing waits for the end of dark.
+            c.dark = {"since": time.time(), "until": None, "hold": False}
+            called = len(asked)
+            await send_photo("c-dark", label="the receipt")
+            status, sent, _ = await lan_http("POST", "/command", {"id": "c-dark", "kind": "ask", "images": 1,
+                                                                    "text": "Is this the right total?"}, tablet)
+            await until(lambda: agent.turns[-1][0] == sent["turn"])
+            await until(lambda: not c.pending_turns)
+            first = agent.turns[-1][1].split("\n")[0]
+            assert first.startswith(relay.settings.render(f"Images: 1 is the receipt {OWNER} sent from the Tablet.")) \
+                and DARK_IMAGES[len("Images: none. "):] in first, first
+            assert handed[-1] == [photo] and len(asked) == called, (handed[-1], asked[called:])
+            assert not c.dark_held, c.dark_held
+            c.dark = None
+
+            # After a restart Rook holds none of the photos sent before it: the request is refused until the device
+            # sends them again, and then carries them (ImageAttach model, restart counterexample).
+            await send_photo("c-restart")
+            c.harness.turn = real_turn
+            c = await start_lan(port=await crash(c))
+            real_turn = c.harness.turn
+            c.harness.turn = lambda *args: (handed.append(list(args[4])), real_turn(*args))[1]
+            status, sent, _ = await lan_http("POST", "/command", {"id": "c-restart", "kind": "ask", "images": 1,
+                                                                    "text": "After the restart?"}, tablet)
+            assert (status, sent["error"]) == (409, session.IMAGES_MISSING), sent
+            await send_photo("c-restart")
+            status, sent, _ = await lan_http("POST", "/command", {"id": "c-restart", "kind": "ask", "images": 1,
+                                                                    "text": "After the restart?"}, tablet)
+            assert status == 200, sent
+            await until(lambda: agent.turns[-1][0] == sent["turn"])
+            await until(lambda: not c.pending_turns)
+            assert handed[-1][-1] == photo, handed[-1]
+
+            # Removing the registration, and revoking a device, drop its surface. The revoke drops it at once, while
+            # the store still writes.
+            status, data, _ = await lan_http("POST", "/command", {"id": "s-4", "kind": "surface", "port": None}, tablet)
+            assert status == 200 and data == {"ok": True, "surface": None} and c.phone.surface(tablet_id) is None
+            status, data, _ = await lan_http("POST", "/command", {**register, "id": "s-5"}, tablet)
+            assert status == 200 and c.phone.surface(tablet_id)
+            store, gate = c.phone.server.store, threading.Event()
+            real_revoke = store.revoke
+            store.revoke = lambda device_id: (gate.wait(5), real_revoke(device_id))[1]
+            revoking = asyncio.create_task(c.request(f"device revoke {tablet_id}", ""))
+            await asyncio.sleep(0.1)
+            assert not revoking.done() and c.phone.surface(tablet_id) is None, "a revoked device kept its surface"
+            gate.set()
+            assert (await revoking)["revoked"] is True
+            store.revoke = real_revoke
+            assert c.phone.surface(tablet_id) is None and tablet_id not in c.phone.registered
+            assert [row.device_id for row in c.phone.server.store.surfaces()] == [phone_id]
+            # A registration whose store write lands just before a revoke, and resumes after it, keeps nothing
+            # (SurfaceReg model counterexample).
+            status, data, cookies = await lan_http("POST", "/pair", {"code": pairing_code(), "name": "Laptop"})
+            laptop, laptop_id = cookies[0].decode(), data["device"]["id"]
+            wrote, resume = threading.Event(), threading.Event()
+            real_set = store.set_surface
+            store.set_surface = lambda *args: (real_set(*args), wrote.set(), resume.wait(5))[0]
+            registering = asyncio.create_task(lan_http("POST", "/command", {**register, "id": "s-6"}, laptop))
+            await asyncio.to_thread(wrote.wait, 5)
+            assert (await c.request(f"device revoke {laptop_id}", ""))["revoked"] is True
+            resume.set()
+            status, data, _ = await registering
+            store.set_surface = real_set
+            assert status == 401 and laptop_id not in c.phone.registered and c.phone.surface(laptop_id) is None, data
+            assert all(row.device_id != laptop_id for row in store.surfaces())
+            c.harness.turn = real_turn
+        finally:
+            surface_server.close()
+            await surface_server.wait_closed()
+        await crash(c)
 
         # With ROOK_PHONE_MEASURE set to a folder on a real disk: a turn with tool calls and a streamed answer, with no
         # client attached and with 20.

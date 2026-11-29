@@ -219,13 +219,27 @@ def read_screen(machine, agent, lines, timeout=SECONDS, *, source=None, blocked=
     try:
         text = read(preferred, blocked)
     except Failed as error:
-        if preferred != "recent-unwrapped" or error.code != "agent_not_idle" or time.monotonic() >= deadline:
+        if time.monotonic() >= deadline:
             raise
-        text = read("visible", True)
-        blocked = True
-    if not text and blocked and source is None and time.monotonic() < deadline:
-        return read("detection", True)
+        if preferred == "recent-unwrapped" and error.code == "agent_not_idle":
+            text, blocked = read("visible", True), True
+        elif preferred == "visible" and source is None and error.code not in ("timeout", "agent_not_found"):
+            text = read("recent-unwrapped", True)  # An older Herdr has no visible source.
+        else:
+            raise
+    if blocked and source is None and not prompt_shown(text) and time.monotonic() < deadline:
+        try:
+            found = read("detection", True)
+        except Failed:  # An older Herdr has no detection source either.
+            found = ""
+        if prompt_shown(found) or not text:
+            return found
     return text
+
+
+def prompt_shown(text):
+    """Whether a blocked agent's screen shows its question or approval, not only older output."""
+    return bool(APPROVAL.search(text or "") or dialog(text))
 
 
 def sends_path():
@@ -362,9 +376,10 @@ def free_name(base, taken):
     raise Failed("No free agent name.")
 
 
-# Each agent's own effort flag, and the levels its CLI takes: claude --help, and Codex's model_reasoning_effort.
+# Each agent's own effort flag, and the levels its CLI takes: claude --help, Codex's model_reasoning_effort, and agy --help.
 EFFORTS = {"claude": (["--effort", "{}"], ("low", "medium", "high", "xhigh", "max")),
-           "codex": (["-c", "model_reasoning_effort={}"], ("low", "medium", "high", "xhigh", "max", "ultra"))}
+           "codex": (["-c", "model_reasoning_effort={}"], ("low", "medium", "high", "xhigh", "max", "ultra")),
+           "agy": (["--effort", "{}"], ("low", "medium", "high", "xhigh", "max"))}
 
 CODEX_MODEL = r"[A-Za-z0-9][A-Za-z0-9._:/-]*"
 CODEX_MODEL_CONFIRMATION = re.compile(

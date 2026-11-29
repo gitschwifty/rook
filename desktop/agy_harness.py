@@ -39,7 +39,7 @@ import time
 
 import antigravity_home  # Rook's private agy folder: its skills, instructions and command guard.
 import desk
-from harness import Harness
+from harness import Harness, image_type
 import machine
 import plugin_loader
 import settings  # noqa: E402
@@ -148,8 +148,9 @@ SCRIPTS = {ROOT / "desktop/relay.py", ROOT / "skills/delegate/scripts/t3_threads
 # would show a card under agy anyway; it is empty, so dark and set pass as under Claude Code (the review agreed:
 # going dark is reversible, and set only saves a checked setting for the next start). RELAY_PROMPT are the prompt's own
 # commands. restart, reload and daily-restart are refused outright, by antigravity_home: Rook never restarts itself.
-RELAY_SKILLS = ("get", "voices", "fonts", "dusts", "set ", "show ", "dark ", "media", "forge ", "wow-note ", "wow-data ", "project new ",
-                "watch ", "work ", "inbox", "threads", "mailbox ", "handoff --print ", "clip ", "audition", "onboard ",
+RELAY_SKILLS = ("get", "voices", "fonts", "dusts", "screens", "set ", "show ", "dark ", "media", "forge ", "wow-note ", "wow-data ", "project new ",
+                "watch ", "work ", "models", "inbox", "threads", "mailbox ", "handoff --print ", "clip ", "audition", "onboard ",
+                "starter ",
                 "herdr agents", "herdr read ", "pi ", "update --install", "pronounce ")
 RELAY_CARD = ()
 RELAY_PROMPT = ("timer ", "remember ")
@@ -557,8 +558,8 @@ class Antigravity(Harness):
         self.outbox.append((uuid, [{"type": "text", "text": text}]))
 
     def turn(self, process, session, uuid, text, shots, steer):
-        """Send one turn: JPEG images, then the text. A prompt sent while one runs steers it."""
-        blocks = [{"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(shot).decode()}
+        """Send one turn: the images, then the text. A prompt sent while one runs steers it."""
+        blocks = [{"type": "image", "mimeType": image_type(shot), "data": base64.b64encode(shot).decode()}
                   for shot in shots] + [{"type": "text", "text": text}]
         # A card still open means the owner moved on without answering it, perhaps without seeing it. agy waits for that
         # answer before it reads this turn, so the card is declined and taken back, and this turn goes ahead.

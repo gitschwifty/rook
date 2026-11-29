@@ -116,6 +116,7 @@ run relay-memory "$SYS_PY" desktop/relay.py --check-memory
 run relay-shared-memory "$SYS_PY" desktop/relay.py --check-shared-memory
 run relay-plugins "$SYS_PY" desktop/relay.py --check-plugins
 run relay-verify "$PY" desktop/relay.py --check-verify
+run models "$SYS_PY" desktop/models.py --check
 run work "$SYS_PY" desktop/work.py
 run watch "$SYS_PY" desktop/watch.py
 run mailbox "$SYS_PY" desktop/mailbox.py
@@ -123,6 +124,7 @@ run journal "$SYS_PY" desktop/journal.py
 run agent-inbox "$SYS_PY" desktop/agent_inbox.py --check
 run render "$SYS_PY" desktop/render.py --check
 run server "$PY" desktop/server.py --check
+run surface "$SYS_PY" desktop/surface.py --check
 run speech-words "$PY" desktop/speech.py --check-words
 run speech-warm "$PY" desktop/speech.py --check-warm
 run turn-end "$PY" desktop/turn_end.py --check
