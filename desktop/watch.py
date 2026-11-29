@@ -603,17 +603,18 @@ class Watcher:
         machine, thread = source.get("machine"), source.get("thread")
         if not thread or not machine:
             return True
-        if thread.startswith(HERDR):
-            if not source.get("codex_question"):
-                return True
-            label, agent = herdr_target(thread)
-            key, question, error = await self.herdr_question(label, agent)
-            return bool(error or key or question)
         if time.time() - source.get("rechecked_at", 0) < 10:
             return True
         at = time.time()
         if thread.startswith(HERDR):  # A Herdr agent's own state, and its screen when Herdr may read a dialog as idle.
             where, agent = herdr_target(thread)
+            entry = self.entries.get((machine, thread), {})
+            if source.get("codex_question") or entry.get("codex_question_mark"):
+                key, question, error = await self.herdr_question(where, agent)
+                if error or key or question:
+                    return True
+                if source.get("codex_question"):
+                    return False
             result, error = await self.herdr(where, "agent", "get", agent)
             status = ((result or {}).get("agent") or {}).get("agent_status")
             if (error and not error.startswith("agent_not_found") or status == "blocked"

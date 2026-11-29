@@ -1,6 +1,6 @@
 ---
 name: herdr
-description: "Hand ⟦owner⟧'s work to coding agents in Herdr, and report on them. Use it for Herdr or Pi agents, including requests to watch an existing workspace or tab, send a message, start an agent, or read a Pi session. Also use it for a hand-off that names no orchestrator when your system prompt says such hand-offs go to Herdr."
+description: "Hand ⟦owner⟧'s work to coding agents in Herdr, and report on them. Use it for Herdr or Pi agents, including requests to watch an existing workspace or tab, send a message, start an agent, or read a Pi session, such as \"watch the testing tab in rook\" or \"start a Pi session\". Also use it for a hand-off that names no orchestrator when your system prompt says such hand-offs go to Herdr."
 allowed-tools: Bash(⟦python⟧ ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py herdr agents*), Bash(⟦python⟧ ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py herdr read *), Bash(⟦python⟧ ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py herdr watch *), Bash(⟦python⟧ ${CLAUDE_PLUGIN_ROOT}/../desktop/relay.py pi *)
 ---
 

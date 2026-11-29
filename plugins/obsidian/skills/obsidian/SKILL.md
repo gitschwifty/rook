@@ -1,6 +1,6 @@
 ---
 name: obsidian
-description: Save an explicitly dictated note to Obsidian when ⟦owner⟧ asks.
+description: "Save an explicitly dictated note to Obsidian when ⟦owner⟧ asks, such as \"save this note to Obsidian\"."
 ---
 
 # Save a note to Obsidian
